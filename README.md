@@ -35,3 +35,5 @@
 - Forward pass only, non-causal, fp16.
 - fa1 and fa2 both use PyTorch 2.0.1 with CUDA 11.8. Each batch job runs `standard` and its own FlashAttention version.
 - Compare runs from the same node where possible.
+
+srun --partition=gpu --gres=gpu:a100:1 --nodes=1 --ntasks=1 --cpus-per-task=8 --mem=32G --time=02:00:00 --pty bash

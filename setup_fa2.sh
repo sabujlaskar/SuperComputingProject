@@ -9,4 +9,7 @@ python -m venv venv_fa2
 source venv_fa2/bin/activate
 pip install --upgrade pip wheel
 pip install -r requirements.txt
-MAX_JOBS=4 pip install flash-attn==2.5.6 --no-build-isolation
+# Build in scratch: flash-attn 2.5.6 fails if the temp and pip cache folders are on different filesystems
+mkdir -p "$SCRATCH/tmp"
+export TMPDIR="$SCRATCH/tmp"
+MAX_JOBS=2 pip install flash-attn==2.5.6 --no-build-isolation
