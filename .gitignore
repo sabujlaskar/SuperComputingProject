@@ -1,0 +1,16 @@
+# Virtual environments
+venv/
+venv_*/
+
+# Python
+__pycache__/
+*.pyc
+
+# IDE and macOS
+.idea/
+.DS_Store
+
+# Slurm logs and quick test results
+*.out
+test.csv
+results.csv

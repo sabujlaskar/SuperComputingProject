@@ -1,0 +1,7 @@
+--extra-index-url https://download.pytorch.org/whl/cu118
+torch==2.0.1+cu118
+numpy<2
+nvidia-ml-py
+packaging
+ninja
+psutil
