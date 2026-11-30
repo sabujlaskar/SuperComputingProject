@@ -43,12 +43,6 @@ For each step: implement -> review code -> add Slurm script -> run on HPRC -> ch
 - [ ] Split-KV on and off
 - [ ] Number of splits
 
-## Step 7: Stall scenarios
-- [ ] Scenarios where warps / threads stall
-- [ ] Scenarios where thread blocks cannot be scheduled (low occupancy)
-- [ ] Scenarios where SMs are idle
-- [ ] Confirm each with `ncu`, and measure its power and energy
-
 ## Step 8: Precision
 - [ ] fp16 and bf16
 
@@ -58,12 +52,10 @@ For each step: implement -> review code -> add Slurm script -> run on HPRC -> ch
 ## Step 10: Prefill and decode
 - [ ] Prefill
 - [ ] Decode (with a key/value cache)
+- [ ] Forward and backward pass
 
 ## Step 11: Grouped-query attention
 - [ ] Fewer key/value heads than query heads (FA-2 only)
-
-## Step 12: Training
-- [ ] Forward and backward pass
 
 ## Step 13: Models and datasets
 - [ ] Choose models (causal and non-causal) and datasets
@@ -73,6 +65,12 @@ For each step: implement -> review code -> add Slurm script -> run on HPRC -> ch
 - [ ] Padded requests
 - [ ] Variable-length requests
 - [ ] Requests joining and leaving the batch over time
+
+## Step 7: Stall scenarios
+- [ ] Scenarios where warps / threads stall
+- [ ] Scenarios where thread blocks cannot be scheduled (low occupancy)
+- [ ] Scenarios where SMs are idle
+- [ ] Confirm each with `ncu`, and measure its power and energy
 
 ## Step 15: Final analysis
 - [ ] For each workload, find the fastest configuration

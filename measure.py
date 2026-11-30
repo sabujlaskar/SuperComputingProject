@@ -31,7 +31,8 @@ DEVICE = "cuda"
 
 FIELDS = [
     "run_id", "timestamp", "gpu", "backend", "tile_m", "tile_n", "warps",
-    "q_in_regs", "share_qk", "experiment", "batch", "seqlen", "heads", "kv_heads", "dim", "causal", "repeats", "warmup_s",
+    "q_in_regs", "share_qk", "num_splits",
+    "experiment", "batch", "seqlen", "heads", "kv_heads", "dim", "causal", "repeats", "warmup_s",
     "min_window_s", "repeat", "status", "calls", "window_s",
     "ms_per_call", "total_energy_j", "joules_per_call", "avg_power_w", "sampled_power_w",
     "idle_power_w", "sm_clock_mhz",
@@ -41,7 +42,7 @@ FIELDS = [
 # One finished pair is identified by these columns
 PAIR_KEY = ["experiment", "batch", "seqlen", "heads", "kv_heads", "dim", "causal",
             "repeats", "warmup_s", "min_window_s", "tile_m", "tile_n", "warps",
-            "q_in_regs", "share_qk"]
+            "q_in_regs", "share_qk", "num_splits"]
 TRACE_FIELDS = ["t_s", "power_w", "sm_clock_mhz", "mem_clock_mhz", "temp_c", "throttle"]
 
 
@@ -55,11 +56,12 @@ def flash_attn_version(backend):
     return version
 
 
-def tile_columns(tile, q_in_regs=False, share_qk=False):
-    """CSV columns of a kernel configuration; all say "default" when FlashAttention chose it."""
+def tile_columns(tile, q_in_regs=False, share_qk=False, num_splits="default"):
+    """CSV columns of a kernel configuration; "default" means FlashAttention chose it."""
     names = ("tile_m", "tile_n", "warps", "q_in_regs", "share_qk")
     values = ("default",) * 5 if tile == "default" else (*tile.split(","), q_in_regs, share_qk)
-    return dict(zip(names, values))
+    # a chosen tile always runs with split-KV off, which is 1 split
+    return dict(zip(names, values), num_splits=num_splits if tile == "default" else 1)
 
 
 def set_tile(flash, tile, q_in_regs=False, share_qk=False):
@@ -81,7 +83,8 @@ def set_tile(flash, tile, q_in_regs=False, share_qk=False):
     os.environ["FA_TILE"] = choice
 
 
-def make_kernel(backend, batch, seqlen, heads, dim, kv_heads=None, causal=False):
+def make_kernel(backend, batch, seqlen, heads, dim, kv_heads=None, causal=False,
+                num_splits="default"):
     """Create the inputs once and return a function that runs attention once."""
     kv_heads = kv_heads or heads
     if heads % kv_heads:
@@ -111,8 +114,13 @@ def make_kernel(backend, batch, seqlen, heads, dim, kv_heads=None, causal=False)
         return standard
 
     if backend == "fa2":
-        from flash_attn import flash_attn_func
-        return lambda: flash_attn_func(q, k, v, causal=causal)
+        if num_splits == "default":
+            from flash_attn import flash_attn_func
+            return lambda: flash_attn_func(q, k, v, causal=causal)
+        # The same attention through the KV-cache function, which accepts the number of splits
+        # of K/V: 1 turns split-KV off
+        from flash_attn import flash_attn_with_kvcache
+        return lambda: flash_attn_with_kvcache(q, k, v, causal=causal, num_splits=num_splits)
 
     from flash_attn.flash_attn_interface import flash_attn_unpadded_func
     q, k, v = (x.reshape(batch * seqlen, heads, dim) for x in (q, k, v))
@@ -275,7 +283,7 @@ class Session:
         print(f"ERROR, pair not saved: {row['backend']} {pair_key(row)}: {message}", flush=True)
 
 
-def run_backend(session, experiment, backend, shape, tile, q_in_regs, share_qk):
+def run_backend(session, experiment, backend, shape, tile, q_in_regs, share_qk, num_splits):
     """Rows for all repeats of one backend, or None after an unexpected error."""
     args = session.args
     rows = []
@@ -285,13 +293,13 @@ def run_backend(session, experiment, backend, shape, tile, q_in_regs, share_qk):
         row = dict(shape, run_id=run_id,
                    timestamp=datetime.datetime.now().isoformat(timespec="seconds"),
                    gpu=session.gpu,
-                   **tile_columns(tile, q_in_regs, share_qk),
+                   **tile_columns(tile, q_in_regs, share_qk, num_splits),
                    backend=backend, experiment=experiment, repeats=args.repeats,
                    warmup_s=args.warmup, min_window_s=args.seconds,
                    repeat=repeat, idle_power_w=session.idle_w, status="ok")
         kernel = error = None
         try:
-            kernel = make_kernel(backend, **shape)
+            kernel = make_kernel(backend, **shape, num_splits=num_splits)  # `standard` ignores it
             metrics, samples = measure(session.handle, kernel, args.warmup, args.seconds)
             row.update(metrics)
             write_trace(os.path.join(session.traces, run_id + ".csv"), samples)
@@ -313,7 +321,7 @@ def run_backend(session, experiment, backend, shape, tile, q_in_regs, share_qk):
             return None
         rows.append(row)
         print(f"{experiment} {backend} {shape} tile={tile} q_in_regs={q_in_regs} "
-              f"share_qk={share_qk} repeat={repeat} {row['status']} "
+              f"share_qk={share_qk} num_splits={num_splits} repeat={repeat} {row['status']} "
               f"{row.get('joules_per_call', '')}", flush=True)
         if row["status"] != "ok":
             break
@@ -321,13 +329,16 @@ def run_backend(session, experiment, backend, shape, tile, q_in_regs, share_qk):
 
 
 def run_pair(session, experiment, batch, seqlen, heads, dim, causal, kv_heads=None,
-             tile="default", q_in_regs=False, share_qk=False):
+             tile="default", q_in_regs=False, share_qk=False, num_splits="default"):
     """Measure `standard` and FlashAttention for one configuration, then save both."""
     shape = {"batch": batch, "seqlen": seqlen, "heads": heads,
              "kv_heads": kv_heads or heads, "dim": dim, "causal": causal}
     args = session.args
+    if num_splits != "default" and (args.flash != "fa2" or tile != "default"):
+        raise SystemExit("num_splits needs --flash fa2 and the default tile (split-KV has its "
+                         "own tile sizes)")
     set_tile(args.flash, tile, q_in_regs, share_qk)  # `standard` is not affected by it
-    columns = tile_columns(tile, q_in_regs, share_qk)
+    columns = tile_columns(tile, q_in_regs, share_qk, num_splits)
     key = pair_key(dict(shape, **columns, experiment=experiment, repeats=args.repeats,
                         warmup_s=args.warmup, min_window_s=args.seconds))
     if key in session.done:
@@ -336,7 +347,8 @@ def run_pair(session, experiment, batch, seqlen, heads, dim, causal, kv_heads=No
 
     pair = []
     for backend in session.backends:
-        rows = run_backend(session, experiment, backend, shape, tile, q_in_regs, share_qk)
+        rows = run_backend(session, experiment, backend, shape, tile, q_in_regs, share_qk,
+                           num_splits)
         if rows is None:
             return  # nothing is saved, so the whole pair is redone next time
         pair += rows
@@ -412,6 +424,23 @@ def main():
                 for batch in batches:
                     run_pair(session, model, batch=batch, seqlen=seqlen, heads=heads, dim=dim,
                              causal=causal, kv_heads=kv_heads, tile="default")
+
+        # Experiment 7 (FA-2 only): split-KV off (1), a chosen number of splits, and FA-2's own
+        # choice. Batch 1 and few heads, where the normal kernel can have too few thread blocks
+        # to keep all SMs busy
+        if args.flash == "fa2":
+            splits = ("default", 1, 2, 4, 8, 16, 32)
+            seqlens = (512, 32768)
+            heads_list = (1, 8)
+            dims = (64, 128)
+            batch, causal = 1, True
+            for dim in dims:
+                for seqlen in seqlens:
+                    for heads in heads_list:
+                        for num_splits in splits:
+                            run_pair(session, "split_kv", batch=batch, seqlen=seqlen,
+                                     heads=heads, dim=dim, causal=causal, tile="default",
+                                     num_splits=num_splits)
 
     else:
         # Experiment 5: tile size and warps. The default is 128,128,4 for head dim 64 and

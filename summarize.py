@@ -8,7 +8,7 @@ import sys
 
 KEYS = ["experiment", "backend", "batch", "seqlen", "heads", "kv_heads", "dim", "causal",
         "repeats", "warmup_s", "min_window_s",
-        "tile_m", "tile_n", "warps", "q_in_regs", "share_qk"]
+        "tile_m", "tile_n", "warps", "q_in_regs", "share_qk", "num_splits"]
 METRICS = ["ms_per_call", "joules_per_call", "avg_power_w", "total_energy_j", "sm_clock_mhz",
            "mem_clock_mhz", "max_temp_c", "power_cap_fraction"]
 

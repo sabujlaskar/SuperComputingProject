@@ -171,3 +171,22 @@ Part of the same patched build, scripts and job as Step 4 (`run_fa2_tiles.slurm`
 - Experiments 5 and 6 together take about 6 hours (5 repeats) by a rough estimate, plus the resource part. If
   the job stops at the time limit, submit it again.
 - After changing `patch_flash_attn.py`, delete `venv_fa2_tiles` and run `setup_fa2_tiles.sh` again.
+
+## Step 6: split-KV
+
+Experiment 7 in `measure.py` (and the matching block in `resources.py`), FA-2 only. It runs as part
+of `run_fa2.slurm` with the normal package: no patch or rebuild is needed.
+
+| `num_splits` | Meaning | How it is called |
+|---|---|---|
+| `default` | FA-2 decides from the shape | `flash_attn_func` |
+| 1 | split-KV off | `flash_attn_with_kvcache(..., num_splits=1)` |
+| 2 to 32 | K/V cut into that many parts | `flash_attn_with_kvcache(..., num_splits=N)` |
+
+- With more than 1 split, FA-2 uses a different kernel (fixed tile 64 x 256 for head dimension 64,
+  64 x 128 for 128) plus a second kernel that combines the partial results.
+- At length 512 there are only 2 or 4 key blocks, so larger numbers leave some splits empty.
+- A chosen tile (Steps 4-5) always runs with 1 split, and `num_splits` cannot be combined with it.
+- `default` does not record which number FA-2 chose. In the resources CSV, the kernel names show
+  whether the split kernel ran, and `grid_blocks` the size of its grid.
+- Results CSVs written before this step have fewer columns. Move them before running again.

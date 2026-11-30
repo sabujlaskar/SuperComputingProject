@@ -2,7 +2,9 @@
 
 Usage (on a GPU node): python verify.py standard|fa1|fa2
 Cases: non-causal, causal, grouped-query (not FA-1), head dimension 128 and an uneven length.
-In the patched FA-2 build (venv_fa2_tiles), every compiled configuration is checked too.
+For FA-2, each forced number of KV splits is checked too (1 must use the normal kernel, more
+must use the split-KV kernel). In the patched build (venv_fa2_tiles), every compiled
+configuration is checked as well.
 """
 import math
 import re
@@ -38,10 +40,10 @@ def reference(batch, seqlen, heads, kv_heads, dim, causal):
     return (torch.softmax(scores, dim=-1) @ v).transpose(1, 2)  # (B, N, H, D)
 
 
-def check(backend, shape):
+def check(backend, shape, num_splits="default"):
     """Return (kernel function, relative error against the reference)."""
     torch.manual_seed(SEED)
-    kernel = measure.make_kernel(backend, **shape)
+    kernel = measure.make_kernel(backend, **shape, num_splits=num_splits)
     ref = reference(**shape)
     out = kernel()
     if backend == "standard":
@@ -63,7 +65,10 @@ def main():
     if backend != "standard":
         print("flash_attn", measure.flash_attn_version(backend))
     failed = False
-    for choice in tile_choices(backend):
+    runs = [(choice, "default") for choice in tile_choices(backend)]
+    if backend == "fa2":
+        runs += [("default", num_splits) for num_splits in (1, 2, 4, 8, 16, 32)]
+    for choice, num_splits in runs:
         tile, q_in_regs, share_qk = choice, False, False
         if choice != "default":  # "M,N,warps,q_in_regs,share_qk"
             tile = choice.rsplit(",", 2)[0]
@@ -74,7 +79,7 @@ def main():
             if backend == "fa1" and shape["kv_heads"] != shape["heads"]:
                 print(f"SKIP {name}: FA-1 has no grouped-query attention")
                 continue
-            kernel, error = check(backend, shape)
+            kernel, error = check(backend, shape, num_splits)
             ok = error < 1e-2  # also False for NaN
             with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
                 kernel()
@@ -86,10 +91,14 @@ def main():
                 for flag in (q_in_regs, share_qk):  # printed as true/false or (bool)1/(bool)0
                     wanted += rf"\s*(?:{str(flag).lower()}|\(bool\){int(flag)}),"
                 ok = ok and any(re.search(wanted, n) for n in names)
+            if num_splits != "default":  # 1 split is the normal kernel, more is the split-KV one
+                ok = ok and bool(names) and any("splitkv" in n for n in names) == (num_splits > 1)
             failed |= not ok
             label = name if choice == "default" else f"config {choice}, {name}"
+            if num_splits != "default":
+                label = f"num_splits {num_splits}, {name}"
             print(f"{'PASS' if ok else 'FAIL'} {label}: relative error {error:.2e}")
-            if choice == "default" or not ok:
+            if (choice == "default" and num_splits == "default") or not ok:
                 for n in names:
                     print("     kernel:", n)
     if failed:
