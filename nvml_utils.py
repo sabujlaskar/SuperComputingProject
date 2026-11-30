@@ -29,21 +29,53 @@ def energy_mj(handle):
     return pynvml.nvmlDeviceGetTotalEnergyConsumption(handle)
 
 
-class PowerSampler:
-    """Samples power (W) in a background thread, as a cross-check on the energy counter."""
+# Bits of NVML's "clocks throttle reasons" mask
+THROTTLE_REASONS = {
+    0x1: "gpu_idle", 0x2: "app_clocks_setting", 0x4: "sw_power_cap", 0x8: "hw_slowdown",
+    0x10: "sync_boost", 0x20: "sw_thermal", 0x40: "hw_thermal", 0x80: "hw_power_brake",
+    0x100: "display_clock",
+}
 
-    def __init__(self, handle, interval_s=0.02):
+
+def throttle_names(mask):
+    return "|".join(name for bit, name in THROTTLE_REASONS.items() if mask & bit) or "none"
+
+
+def read_state(handle):
+    """One snapshot of power, clocks, temperature and throttle reasons."""
+    try:
+        throttle = pynvml.nvmlDeviceGetCurrentClocksThrottleReasons(handle)
+    except pynvml.NVMLError:
+        throttle = None  # not supported or not permitted
+    return {
+        "power_w": pynvml.nvmlDeviceGetPowerUsage(handle) / 1000,
+        "sm_clock_mhz": pynvml.nvmlDeviceGetClockInfo(handle, pynvml.NVML_CLOCK_SM),
+        "mem_clock_mhz": pynvml.nvmlDeviceGetClockInfo(handle, pynvml.NVML_CLOCK_MEM),
+        "temp_c": pynvml.nvmlDeviceGetTemperature(handle, pynvml.NVML_TEMPERATURE_GPU),
+        "throttle": throttle,
+    }
+
+
+class StateSampler:
+    """Records read_state() over time in a background thread."""
+
+    def __init__(self, handle, interval_s=0.05):
         self.handle, self.interval_s = handle, interval_s
-        self.samples = []  # (time_s, watts)
+        self.samples = []
+
+    def _sample(self):
+        state = read_state(self.handle)
+        state["t_s"] = time.perf_counter() - self._start
+        self.samples.append(state)
 
     def _run(self):
-        while not self._stop.is_set():
-            watts = pynvml.nvmlDeviceGetPowerUsage(self.handle) / 1000
-            self.samples.append((time.perf_counter(), watts))
-            time.sleep(self.interval_s)
+        while not self._stop.wait(self.interval_s):
+            self._sample()
 
     def __enter__(self):
+        self._start = time.perf_counter()
         self._stop = threading.Event()
+        self._sample()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
         return self
@@ -51,8 +83,4 @@ class PowerSampler:
     def __exit__(self, *exc):
         self._stop.set()
         self._thread.join()
-
-    def mean_watts(self):
-        if not self.samples:
-            return float("nan")
-        return sum(w for _, w in self.samples) / len(self.samples)
+        self._sample()
