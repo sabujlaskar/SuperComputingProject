@@ -1,4 +1,42 @@
-# FlashAttention energy study: first run on TAMU HPRC
+# FlashAttention energy study
+
+## Progress so far
+
+**Goal:** measure how FlashAttention's kernel configuration affects energy on A100 GPUs (TAMU
+Grace). We use the existing FA-1 (1.0.9) and FA-2 (2.5.6) packages and compare them with standard
+attention.
+
+**Done and checked on Grace**
+- Separate environments for FA-1 and FA-2 (PyTorch 2.0.1, CUDA 11.8).
+- `verify.py` passes for both: attention outputs are correct.
+- The GPU's energy counter and power are readable.
+
+**Early result** (batch 8, length 4096, 8 heads, head dim 64; from a first, simpler script)
+
+| | Time per call | Energy per call |
+|---|---|---|
+| Standard | ~11.4 ms | ~2.84 J |
+| FA-1 | ~3.25 ms | ~0.81 J |
+| FA-2 | ~1.68 ms | ~0.42 J |
+
+Nearly all runs were at the 250 W power cap, so energy followed time.
+
+**Code written, not yet run on a GPU**
+- Steps 1 and 2 (`measure.py`): time, energy, power, clocks, temperature and throttling over
+  sequence length, batch size, heads, head dimension, causal mask and model attention shapes.
+- Step 3 (`resources.py`): shared memory, registers, blocks per SM, occupancy and Tensor Core
+  utilization of the default kernels.
+
+**Still to check on Grace**
+- A full batch job with `sbatch`.
+- Nsight Compute (`ncu`) access to hardware counters (needed for Tensor Core utilization).
+- Throttle reasons readable.
+- FA-2 builds from source (needed from Step 4).
+
+**Next:** run Steps 1 to 3, then Step 4 onward (tile sizes and warps, ...). The full list is in
+`TODO.md`.
+
+## First run on TAMU HPRC
 
 1. Copy this folder (not `venv/`) to your scratch space on a cluster with A100s (Grace or FASTER).
 2. Find the settings: `maxconfig -g a100`, `module spider Python`, `module spider CUDA`.
@@ -59,3 +97,25 @@ Next to `results/fa2.csv` are `fa2_summary.csv` (mean and standard deviation ove
 `fa2_traces/` (power over time) and, if something failed unexpectedly, `fa2_errors.csv`.
 `OOM` and `unsupported` rows are final. Other errors are not saved and are retried.
 Model rows are one attention layer with that model's shape, not the whole model.
+
+## Step 3: shared memory, registers, occupancy and Tensor Core utilization
+
+    sbatch run_resources_fa1.slurm     # standard + fa1 -> results/fa1_resources.csv
+    sbatch run_resources_fa2.slurm     # standard + fa2 -> results/fa2_resources.csv
+
+One row per GPU kernel that an attention call launches (`standard` launches several). The shapes
+are the loops in `main()` of `resources.py`. Finished configurations are skipped.
+
+| Columns | Source |
+|---|---|
+| grid, threads, warps, registers, shared memory per block | PyTorch profiler trace |
+| shared memory per thread, warp, SM, GPU; blocks per SM; `max_occupancy_pct` | calculated |
+| `tensor_util_*`, `achieved_occupancy_pct`, `ncu_theoretical_occupancy_pct`, `sm_active_pct` | `ncu` |
+
+- Per thread and per warp are the block's shared memory divided evenly.
+- `max_blocks_per_sm` is an estimate. Check it against `ncu_theoretical_occupancy_pct`.
+- `tensor_util_active_pct` counts only cycles in which an SM is active, `elapsed` counts all cycles.
+- Status `no_ncu` means the `ncu` columns are empty. The next run retries these rows. The reason
+  is in the job's `.out` file, and ncu's output is in `results/<flash>_resources_ncu/`.
+- The `ncu` metric names have not been tried on Grace. To check them: `ncu --query-metrics`.
+- Do not use these runs for time or energy: `ncu` replays and slows the kernels.
