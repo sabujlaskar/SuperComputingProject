@@ -68,7 +68,7 @@ Nearly all runs were at the 250 W power cap, so energy followed time.
 ## Measurement notes
 
 - Energy is for the GPU board only, and includes idle power. `idle_power_w` is recorded.
-- Forward pass only, fp16. The shape sweeps are causal; model shapes use their model's own mask.
+- Forward pass only, in fp16 except for Step 8. The shape sweeps are causal; model shapes use their model's own mask.
 - fa1 and fa2 both use PyTorch 2.0.1 with CUDA 11.8. Each batch job runs `standard` and its own FlashAttention version.
 
 srun --partition=gpu --gres=gpu:a100:1 --nodes=1 --ntasks=1 --cpus-per-task=8 --mem=32G --time=02:00:00 --pty bash
@@ -189,4 +189,15 @@ of `run_fa2.slurm` with the normal package: no patch or rebuild is needed.
 - A chosen tile (Steps 4-5) always runs with 1 split, and `num_splits` cannot be combined with it.
 - `default` does not record which number FA-2 chose. In the resources CSV, the kernel names show
   whether the split kernel ran, and `grid_blocks` the size of its grid.
+- Results CSVs written before this step have fewer columns. Move them before running again.
+
+## Step 8: precision
+
+Experiment 8 in `measure.py` (and the matching block in `resources.py`) compares fp16 and bf16.
+It runs as part of `run_fa1.slurm` and `run_fa2.slurm`; no rebuild is needed.
+
+- Both are 16-bit. bf16 has the range of fp32 but fewer digits of precision than fp16.
+- FA-1 and FA-2 accept only these two types, so there are no 8-bit or 4-bit runs. Quantized models
+  usually quantize the weights (and sometimes the stored K/V); their attention is still computed
+  on 16-bit values with these kernels.
 - Results CSVs written before this step have fewer columns. Move them before running again.

@@ -1,4 +1,4 @@
-"""Time, energy and power of one attention layer (forward, fp16).
+"""Time, energy and power of one attention layer (forward pass).
 
     python measure.py --flash fa1      runs `standard` and `fa1`
     python measure.py --flash fa2      runs `standard` and `fa2`
@@ -32,7 +32,7 @@ DEVICE = "cuda"
 FIELDS = [
     "run_id", "timestamp", "gpu", "backend", "tile_m", "tile_n", "warps",
     "q_in_regs", "share_qk", "num_splits",
-    "experiment", "batch", "seqlen", "heads", "kv_heads", "dim", "causal", "repeats", "warmup_s",
+    "precision", "experiment", "batch", "seqlen", "heads", "kv_heads", "dim", "causal", "repeats", "warmup_s",
     "min_window_s", "repeat", "status", "calls", "window_s",
     "ms_per_call", "total_energy_j", "joules_per_call", "avg_power_w", "sampled_power_w",
     "idle_power_w", "sm_clock_mhz",
@@ -42,7 +42,7 @@ FIELDS = [
 # One finished pair is identified by these columns
 PAIR_KEY = ["experiment", "batch", "seqlen", "heads", "kv_heads", "dim", "causal",
             "repeats", "warmup_s", "min_window_s", "tile_m", "tile_n", "warps",
-            "q_in_regs", "share_qk", "num_splits"]
+            "q_in_regs", "share_qk", "num_splits", "precision"]
 TRACE_FIELDS = ["t_s", "power_w", "sm_clock_mhz", "mem_clock_mhz", "temp_c", "throttle"]
 
 
@@ -84,7 +84,7 @@ def set_tile(flash, tile, q_in_regs=False, share_qk=False):
 
 
 def make_kernel(backend, batch, seqlen, heads, dim, kv_heads=None, causal=False,
-                num_splits="default"):
+                num_splits="default", precision="fp16"):
     """Create the inputs once and return a function that runs attention once."""
     kv_heads = kv_heads or heads
     if heads % kv_heads:
@@ -92,9 +92,10 @@ def make_kernel(backend, batch, seqlen, heads, dim, kv_heads=None, causal=False,
     if backend == "fa1" and kv_heads != heads:
         raise ValueError("unsupported: FA-1 has no grouped-query attention")
     flash_attn_version(backend)
+    dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}[precision]
 
     def rand(n_heads):
-        return torch.randn(batch, seqlen, n_heads, dim, device=DEVICE, dtype=torch.float16)
+        return torch.randn(batch, seqlen, n_heads, dim, device=DEVICE, dtype=dtype)
 
     q, k, v = rand(heads), rand(kv_heads), rand(kv_heads)
     if backend == "standard":
@@ -283,7 +284,8 @@ class Session:
         print(f"ERROR, pair not saved: {row['backend']} {pair_key(row)}: {message}", flush=True)
 
 
-def run_backend(session, experiment, backend, shape, tile, q_in_regs, share_qk, num_splits):
+def run_backend(session, experiment, backend, shape, tile, q_in_regs, share_qk, num_splits,
+                precision):
     """Rows for all repeats of one backend, or None after an unexpected error."""
     args = session.args
     rows = []
@@ -293,13 +295,14 @@ def run_backend(session, experiment, backend, shape, tile, q_in_regs, share_qk, 
         row = dict(shape, run_id=run_id,
                    timestamp=datetime.datetime.now().isoformat(timespec="seconds"),
                    gpu=session.gpu,
-                   **tile_columns(tile, q_in_regs, share_qk, num_splits),
+                   **tile_columns(tile, q_in_regs, share_qk, num_splits), precision=precision,
                    backend=backend, experiment=experiment, repeats=args.repeats,
                    warmup_s=args.warmup, min_window_s=args.seconds,
                    repeat=repeat, idle_power_w=session.idle_w, status="ok")
         kernel = error = None
         try:
-            kernel = make_kernel(backend, **shape, num_splits=num_splits)  # `standard` ignores it
+            # `standard` ignores num_splits
+            kernel = make_kernel(backend, **shape, num_splits=num_splits, precision=precision)
             metrics, samples = measure(session.handle, kernel, args.warmup, args.seconds)
             row.update(metrics)
             write_trace(os.path.join(session.traces, run_id + ".csv"), samples)
@@ -321,7 +324,7 @@ def run_backend(session, experiment, backend, shape, tile, q_in_regs, share_qk, 
             return None
         rows.append(row)
         print(f"{experiment} {backend} {shape} tile={tile} q_in_regs={q_in_regs} "
-              f"share_qk={share_qk} num_splits={num_splits} repeat={repeat} {row['status']} "
+              f"share_qk={share_qk} num_splits={num_splits} {precision} repeat={repeat} {row['status']} "
               f"{row.get('joules_per_call', '')}", flush=True)
         if row["status"] != "ok":
             break
@@ -329,7 +332,8 @@ def run_backend(session, experiment, backend, shape, tile, q_in_regs, share_qk, 
 
 
 def run_pair(session, experiment, batch, seqlen, heads, dim, causal, kv_heads=None,
-             tile="default", q_in_regs=False, share_qk=False, num_splits="default"):
+             tile="default", q_in_regs=False, share_qk=False, num_splits="default",
+             precision="fp16"):
     """Measure `standard` and FlashAttention for one configuration, then save both."""
     shape = {"batch": batch, "seqlen": seqlen, "heads": heads,
              "kv_heads": kv_heads or heads, "dim": dim, "causal": causal}
@@ -338,7 +342,7 @@ def run_pair(session, experiment, batch, seqlen, heads, dim, causal, kv_heads=No
         raise SystemExit("num_splits needs --flash fa2 and the default tile (split-KV has its "
                          "own tile sizes)")
     set_tile(args.flash, tile, q_in_regs, share_qk)  # `standard` is not affected by it
-    columns = tile_columns(tile, q_in_regs, share_qk, num_splits)
+    columns = dict(tile_columns(tile, q_in_regs, share_qk, num_splits), precision=precision)
     key = pair_key(dict(shape, **columns, experiment=experiment, repeats=args.repeats,
                         warmup_s=args.warmup, min_window_s=args.seconds))
     if key in session.done:
@@ -348,7 +352,7 @@ def run_pair(session, experiment, batch, seqlen, heads, dim, causal, kv_heads=No
     pair = []
     for backend in session.backends:
         rows = run_backend(session, experiment, backend, shape, tile, q_in_regs, share_qk,
-                           num_splits)
+                           num_splits, precision)
         if rows is None:
             return  # nothing is saved, so the whole pair is redone next time
         pair += rows
@@ -441,6 +445,19 @@ def main():
                             run_pair(session, "split_kv", batch=batch, seqlen=seqlen,
                                      heads=heads, dim=dim, causal=causal, tile="default",
                                      num_splits=num_splits)
+
+        # Experiment 8: precision. fp16 and bf16 are the two data types FlashAttention accepts
+        precisions = ("fp16", "bf16")
+        seqlens = (512, 32768)
+        batches = (1, 8)
+        dims = (64, 128)
+        heads, causal = 8, True
+        for dim in dims:
+            for seqlen in seqlens:
+                for batch in batches:
+                    for precision in precisions:
+                        run_pair(session, "precision", batch=batch, seqlen=seqlen, heads=heads,
+                                 dim=dim, causal=causal, tile="default", precision=precision)
 
     else:
         # Experiment 5: tile size and warps. The default is 128,128,4 for head dim 64 and

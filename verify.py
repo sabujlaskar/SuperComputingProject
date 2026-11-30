@@ -1,7 +1,8 @@
 """Check that a backend in measure.py computes correct attention, and show which GPU kernels it runs.
 
 Usage (on a GPU node): python verify.py standard|fa1|fa2
-Cases: non-causal, causal, grouped-query (not FA-1), head dimension 128 and an uneven length.
+Cases: non-causal, causal, grouped-query (not FA-1), head dimension 128, an uneven length and
+bf16. The FlashAttention kernel that ran must also have the right data type.
 For FA-2, each forced number of KV splits is checked too (1 must use the normal kernel, more
 must use the split-KV kernel). In the patched build (venv_fa2_tiles), every compiled
 configuration is checked as well.
@@ -16,7 +17,8 @@ from torch.profiler import ProfilerActivity, profile
 import measure
 
 SEED = 0
-BASE = {"batch": 2, "seqlen": 1024, "heads": 8, "kv_heads": 8, "dim": 64, "causal": False}
+BASE = {"batch": 2, "seqlen": 1024, "heads": 8, "kv_heads": 8, "dim": 64, "causal": False,
+        "precision": "fp16"}
 CASES = {
     "non-causal": {},
     "causal": {"causal": True},
@@ -24,13 +26,16 @@ CASES = {
     "causal grouped-query": {"kv_heads": 2, "causal": True},
     "causal, dim 128": {"dim": 128, "causal": True},
     "causal, uneven length": {"seqlen": 1000, "causal": True},
+    "bf16, causal": {"precision": "bf16", "causal": True},
+    "bf16, dim 128": {"precision": "bf16", "dim": 128},
 }
 
 
-def reference(batch, seqlen, heads, kv_heads, dim, causal):
+def reference(batch, seqlen, heads, kv_heads, dim, causal, precision):
     """Plain attention in float32, from the same random inputs make_kernel creates."""
     torch.manual_seed(SEED)
-    q, k, v = (torch.randn(batch, seqlen, n, dim, device=measure.DEVICE, dtype=torch.float16)
+    dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}[precision]
+    q, k, v = (torch.randn(batch, seqlen, n, dim, device=measure.DEVICE, dtype=dtype)
                .float().transpose(1, 2) for n in (heads, kv_heads, kv_heads))  # (B, H, N, D)
     k, v = (x.repeat_interleave(heads // kv_heads, dim=1) for x in (k, v))
     scores = q @ k.transpose(-1, -2) / math.sqrt(dim)
@@ -93,6 +98,8 @@ def main():
                 ok = ok and any(re.search(wanted, n) for n in names)
             if num_splits != "default":  # 1 split is the normal kernel, more is the split-KV one
                 ok = ok and bool(names) and any("splitkv" in n for n in names) == (num_splits > 1)
+            if backend != "standard":  # kernel names carry the data type (..._bfloat16... for bf16)
+                ok = ok and any("bfloat16" in n for n in names) == (shape["precision"] == "bf16")
             failed |= not ok
             label = name if choice == "default" else f"config {choice}, {name}"
             if num_splits != "default":

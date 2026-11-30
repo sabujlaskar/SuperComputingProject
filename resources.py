@@ -44,7 +44,7 @@ NCU_METRICS = {
 }
 
 KEYS = ["backend", "tile_m", "tile_n", "warps", "q_in_regs", "share_qk", "num_splits",
-        "batch", "seqlen", "heads", "kv_heads", "dim", "causal"]
+        "precision", "batch", "seqlen", "heads", "kv_heads", "dim", "causal"]
 FIELDS = ["timestamp", "gpu"] + KEYS + [
     "status", "kernels", "launch", "kernel_name",
     "grid_blocks", "threads_per_block", "warps_per_block", "regs_per_thread",
@@ -196,14 +196,15 @@ def new_session(results):
 
 
 def run_config(session, backend, batch, seqlen, heads, dim, causal, tile="default",
-               q_in_regs=False, share_qk=False, num_splits="default"):
+               q_in_regs=False, share_qk=False, num_splits="default", precision="fp16"):
     """Collect one backend and shape, and append its rows to the results file."""
     shape = {"batch": batch, "seqlen": seqlen, "heads": heads, "dim": dim, "causal": causal}
-    columns = measure.tile_columns(tile, q_in_regs, share_qk, num_splits)
+    columns = dict(measure.tile_columns(tile, q_in_regs, share_qk, num_splits), precision=precision)
     key = dict(shape, backend=backend, kv_heads=heads, **columns)
     config = "default" if tile == "default" else f"{tile} q_in_regs={q_in_regs} share_qk={share_qk}"
     if num_splits != "default":
         config = f"num_splits={num_splits}"
+    config = f"{config} {precision}"
     if tuple(str(key[k]) for k in KEYS) in session["done"]:
         print(f"skip (finished): {backend} {config} {shape}", flush=True)
         return
@@ -213,7 +214,7 @@ def run_config(session, backend, batch, seqlen, heads, dim, causal, tile="defaul
     measure.set_tile(backend, tile, q_in_regs, share_qk)  # the ncu process inherits this
     kernel = None
     try:
-        kernel = measure.make_kernel(backend, **shape, num_splits=num_splits)
+        kernel = measure.make_kernel(backend, **shape, num_splits=num_splits, precision=precision)
         kernel()  # one-time setup happens here, not inside the profile
         launches, device = read_launches(kernel)
         rows = [dict(base, kernels=len(launches), launch=i, **resources(event, device))
@@ -234,11 +235,13 @@ def run_config(session, backend, batch, seqlen, heads, dim, causal, tile="defaul
         suffix = "" if tile == "default" else f"_t{tile.replace(',', 'x')}_q{int(q_in_regs)}s{int(share_qk)}"
         if num_splits != "default":
             suffix = f"_splits{num_splits}"
+        if precision != "fp16":
+            suffix += f"_{precision}"
         name = f"{backend}{suffix}_b{batch}_n{seqlen}_h{heads}_d{dim}_causal{int(causal)}"
         try:
             if session["ncu_problem"]:
                 raise RuntimeError(session["ncu_problem"])
-            metrics = run_ncu(backend, dict(shape, num_splits=num_splits),
+            metrics = run_ncu(backend, dict(shape, num_splits=num_splits, precision=precision),
                               os.path.join(session["ncu_dir"], name))
             if len(metrics) != len(rows):
                 raise RuntimeError(f"ncu saw {len(metrics)} kernels, the profiler {len(rows)}")
@@ -305,6 +308,15 @@ def main():
                     for num_splits in splits:
                         run_config(session, "fa2", batch=1, seqlen=seqlen, heads=heads, dim=dim,
                                    causal=True, num_splits=num_splits)
+
+    # bf16, on the shapes of Experiment 8 in measure.py (their fp16 results are collected above)
+    if not args.tiles:
+        for dim in (64, 128):
+            for seqlen in (512, 32768):
+                for batch in (1, 8):
+                    for backend in ("standard", args.flash):
+                        run_config(session, backend, batch=batch, seqlen=seqlen, heads=8, dim=dim,
+                                   causal=True, precision="bf16")
 
     if session["failed"]:
         raise SystemExit(f"{session['failed']} configurations failed; see above and run again")
