@@ -81,8 +81,10 @@ experiment block in `main()`.
 
 Batch jobs (submit from the project folder; extra options go to `measure.py`):
 
-    sbatch run_fa1.slurm     # standard + fa1 -> results/fa1.csv
-    sbatch run_fa2.slurm     # standard + fa2 -> results/fa2.csv
+    sbatch run_fa1.slurm     # standard + fa1 -> results/fa1.csv and fa1_resources.csv
+    sbatch run_fa2.slurm     # standard + fa2 -> results/fa2.csv and fa2_resources.csv
+
+Each job runs `verify.py`, then `resources.py` (Step 3), then `measure.py`.
 
 **Resuming:** if a job fails or times out, submit it again. `standard` and FlashAttention are
 measured as a pair on the same GPU, and both are appended to the results file only when both are
@@ -100,8 +102,10 @@ Model rows are one attention layer with that model's shape, not the whole model.
 
 ## Step 3: shared memory, registers, occupancy and Tensor Core utilization
 
-    sbatch run_resources_fa1.slurm     # standard + fa1 -> results/fa1_resources.csv
-    sbatch run_resources_fa2.slurm     # standard + fa2 -> results/fa2_resources.csv
+Collected by the same two jobs, `run_fa1.slurm` and `run_fa2.slurm`. To run only this part, on
+a GPU node with the matching environment:
+
+    python resources.py --flash fa2     # -> results/fa2_resources.csv
 
 One row per GPU kernel that an attention call launches (`standard` launches several). The shapes
 are the loops in `main()` of `resources.py`. Finished configurations are skipped.
@@ -119,3 +123,35 @@ are the loops in `main()` of `resources.py`. Finished configurations are skipped
   is in the job's `.out` file, and ncu's output is in `results/<flash>_resources_ncu/`.
 - The `ncu` metric names have not been tried on Grace. To check them: `ncu --query-metrics`.
 - Do not use these runs for time or energy: `ncu` replays and slows the kernels.
+
+## Step 4: tile size and warps
+
+FlashAttention fixes tile M, tile N and warps when it is compiled. `patch_flash_attn.py` adds 10
+combinations to the FA-2 source, and `FA_TILE="M,N,warps"` picks one at run time (forward pass,
+head dimension 64 or 128, no dropout). It lives in its own environment, so `venv_fa2` stays
+unmodified.
+
+1. Build once, in an interactive session (takes a long time):
+
+       srun --partition=gpu --gres=gpu:a100:1 --nodes=1 --ntasks=1 --cpus-per-task=16 --mem=64G --time=04:00:00 --pty bash
+       bash setup_fa2_tiles.sh
+
+2. Submit from the project folder:
+
+       sbatch run_fa2_tiles.slurm     # -> results/fa2_tiles_resources.csv and fa2_tiles.csv
+
+The job first runs `verify.py fa2`, which checks every tile: correct output, and that the kernel that
+ran really has the requested M, N and warps. It then runs `resources.py --flash fa2 --tiles`
+and `measure.py --flash fa2 --tiles`. The shapes and tiles are variables in `main()` of each script
+(keep the two tile lists the same). To add a combination, edit `TILES` in `patch_flash_attn.py`, build again and add it to both lists.
+
+- `tile_m`, `tile_n`, `warps` say `default` when FlashAttention chose the tile itself (Steps 1-3).
+  Each tile is saved as a pair with its own `standard` measurement, which carries the same
+  tile values although the tile does not affect it.
+- Choosing a tile switches split-KV off, so compare tiles with each other, not with the Step 1-2
+  FA-2 rows (which may use split-KV).
+- The default tile is 128 x 128, 4 warps for head dimension 64, and 128 x 64, 4 warps for 128.
+- The patched build is compiled for the A100 only.
+- The tile experiment is causal only.
+- Energy runs take about 10 hours by a rough estimate; resubmit if a job stops early.
+- Results CSVs written before this step have fewer columns. Move them before running again.

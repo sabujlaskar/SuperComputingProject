@@ -7,7 +7,8 @@ import statistics
 import sys
 
 KEYS = ["experiment", "backend", "batch", "seqlen", "heads", "kv_heads", "dim", "causal",
-        "repeats", "warmup_s", "min_window_s"]
+        "repeats", "warmup_s", "min_window_s",
+        "tile_m", "tile_n", "warps"]
 METRICS = ["ms_per_call", "joules_per_call", "avg_power_w", "total_energy_j", "sm_clock_mhz",
            "mem_clock_mhz", "max_temp_c", "power_cap_fraction"]
 

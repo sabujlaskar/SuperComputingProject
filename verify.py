@@ -1,9 +1,11 @@
 """Check that a backend in measure.py computes correct attention, and show which GPU kernels it runs.
 
 Usage (on a GPU node): python verify.py standard|fa1|fa2
-Cases: non-causal, causal, grouped-query (not FA-1), and head dimension 128.
+Cases: non-causal, causal, grouped-query (not FA-1), head dimension 128 and an uneven length.
+In the patched FA-2 build (venv_fa2_tiles), every tile choice is checked too.
 """
 import math
+import re
 import sys
 
 import torch
@@ -19,6 +21,7 @@ CASES = {
     "grouped-query": {"kv_heads": 2},
     "causal grouped-query": {"kv_heads": 2, "causal": True},
     "causal, dim 128": {"dim": 128, "causal": True},
+    "causal, uneven length": {"seqlen": 1000, "causal": True},
 }
 
 
@@ -47,28 +50,44 @@ def check(backend, shape):
     return kernel, ((out - ref).norm() / ref.norm()).item()
 
 
+def tile_choices(backend):
+    """The default, plus the tiles compiled into a patched FA-2."""
+    if backend != "fa2":
+        return ["default"]
+    import flash_attn
+    return ["default"] + getattr(flash_attn, "TILE_CHOICES", [])
+
+
 def main():
     backend = sys.argv[1]
     if backend != "standard":
         print("flash_attn", measure.flash_attn_version(backend))
     failed = False
-    for name, changes in CASES.items():
-        shape = dict(BASE, **changes)
-        if backend == "fa1" and shape["kv_heads"] != shape["heads"]:
-            print(f"SKIP {name}: FA-1 has no grouped-query attention")
-            continue
-        kernel, error = check(backend, shape)
-        ok = error < 1e-2  # also False for NaN
-        failed |= not ok
-        print(f"{'PASS' if ok else 'FAIL'} {name}: relative error {error:.2e}")
-        with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
-            kernel()
-            torch.cuda.synchronize()
-        for event in prof.key_averages():
-            if "fmha" in event.key or "flash_" in event.key:
-                print("     kernel:", event.key)
+    for tile in tile_choices(backend):
+        measure.set_tile(backend, tile)
+        for name, changes in CASES.items():
+            shape = dict(BASE, **changes)
+            if backend == "fa1" and shape["kv_heads"] != shape["heads"]:
+                print(f"SKIP {name}: FA-1 has no grouped-query attention")
+                continue
+            kernel, error = check(backend, shape)
+            ok = error < 1e-2  # also False for NaN
+            with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+                kernel()
+                torch.cuda.synchronize()
+            names = [e.key for e in prof.key_averages() if "fmha" in e.key or "flash_" in e.key]
+            if tile != "default":  # the kernel that ran must have the requested head dim, M, N and warps
+                wanted = r"Flash_fwd_kernel_traits<" + "".join(
+                    rf"\D*{number}," for number in [shape["dim"], *tile.split(",")])
+                ok = ok and any(re.search(wanted, n) for n in names)
+            failed |= not ok
+            label = name if tile == "default" else f"tile {tile}, {name}"
+            print(f"{'PASS' if ok else 'FAIL'} {label}: relative error {error:.2e}")
+            if tile == "default" or not ok:
+                for n in names:
+                    print("     kernel:", n)
     if failed:
-        raise SystemExit("FAIL: some outputs do not match the reference")
+        raise SystemExit("FAIL: wrong output or wrong kernel, see above")
 
 
 if __name__ == "__main__":

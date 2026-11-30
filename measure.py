@@ -2,10 +2,13 @@
 
     python measure.py --flash fa1      runs `standard` and `fa1`
     python measure.py --flash fa2      runs `standard` and `fa2`
+    python measure.py --flash fa2 --tiles
+                                       tile size and warps (environment venv_fa2_tiles)
     python measure.py --help           all options
 
 The matching environment (venv_fa1 or venv_fa2) must be active. The experiments are the
-loops in main(). Results go to results/<flash>.csv unless --out is given.
+loops in main(). Results go to results/<flash>.csv (with --tiles: results/fa2_tiles.csv)
+unless --out is given.
 
 `standard` and FlashAttention are measured as a pair in the same job (so on the same GPU),
 and their rows are appended to the results file only when both are done. Running again skips
@@ -27,7 +30,7 @@ from summarize import write_summary
 DEVICE = "cuda"
 
 FIELDS = [
-    "run_id", "timestamp", "gpu", "backend",
+    "run_id", "timestamp", "gpu", "backend", "tile_m", "tile_n", "warps",
     "experiment", "batch", "seqlen", "heads", "kv_heads", "dim", "causal", "repeats", "warmup_s",
     "min_window_s", "repeat", "status", "calls", "window_s",
     "ms_per_call", "total_energy_j", "joules_per_call", "avg_power_w", "sampled_power_w",
@@ -37,7 +40,7 @@ FIELDS = [
 ]
 # One finished pair is identified by these columns
 PAIR_KEY = ["experiment", "batch", "seqlen", "heads", "kv_heads", "dim", "causal",
-            "repeats", "warmup_s", "min_window_s"]
+            "repeats", "warmup_s", "min_window_s", "tile_m", "tile_n", "warps"]
 TRACE_FIELDS = ["t_s", "power_w", "sm_clock_mhz", "mem_clock_mhz", "temp_c", "throttle"]
 
 
@@ -49,6 +52,26 @@ def flash_attn_version(backend):
     if version.split(".")[0] != backend[-1]:
         raise SystemExit(f"{backend} requested but flash_attn {version} is installed")
     return version
+
+
+def tile_columns(tile):
+    """CSV columns for a tile: "M,N,warps", or "default" for FlashAttention's own choice."""
+    values = ("default",) * 3 if tile == "default" else tile.split(",")
+    return dict(zip(("tile_m", "tile_n", "warps"), values))
+
+
+def set_tile(flash, tile):
+    """Select the tile for the next FlashAttention calls."""
+    if tile == "default":
+        os.environ.pop("FA_TILE", None)  # unchanged FlashAttention
+        return
+    # Any other tile needs the patched build; the normal package would silently ignore it
+    if flash == "fa2":
+        import flash_attn
+    if flash != "fa2" or tile not in getattr(flash_attn, "TILE_CHOICES", []):
+        raise SystemExit(f"tile {tile} needs the patched FA-2 build (venv_fa2_tiles) "
+                         "with this tile compiled; see patch_flash_attn.py")
+    os.environ["FA_TILE"] = tile
 
 
 def make_kernel(backend, batch, seqlen, heads, dim, kv_heads=None, causal=False):
@@ -245,7 +268,7 @@ class Session:
         print(f"ERROR, pair not saved: {row['backend']} {pair_key(row)}: {message}", flush=True)
 
 
-def run_backend(session, experiment, backend, shape):
+def run_backend(session, experiment, backend, shape, tile):
     """Rows for all repeats of one backend, or None after an unexpected error."""
     args = session.args
     rows = []
@@ -254,7 +277,7 @@ def run_backend(session, experiment, backend, shape):
         run_id = f"{experiment}_{session.counts[experiment]}"
         row = dict(shape, run_id=run_id,
                    timestamp=datetime.datetime.now().isoformat(timespec="seconds"),
-                   gpu=session.gpu,
+                   gpu=session.gpu, **tile_columns(tile),
                    backend=backend, experiment=experiment, repeats=args.repeats,
                    warmup_s=args.warmup, min_window_s=args.seconds,
                    repeat=repeat, idle_power_w=session.idle_w, status="ok")
@@ -281,27 +304,29 @@ def run_backend(session, experiment, backend, shape):
         if error:
             return None
         rows.append(row)
-        print(f"{experiment} {backend} {shape} repeat={repeat} {row['status']} "
+        print(f"{experiment} {backend} {shape} tile={tile} repeat={repeat} {row['status']} "
               f"{row.get('joules_per_call', '')}", flush=True)
         if row["status"] != "ok":
             break
     return rows
 
 
-def run_pair(session, experiment, batch, seqlen, heads, dim, causal, kv_heads=None):
+def run_pair(session, experiment, batch, seqlen, heads, dim, causal, kv_heads=None,
+             tile="default"):
     """Measure `standard` and FlashAttention for one configuration, then save both."""
     shape = {"batch": batch, "seqlen": seqlen, "heads": heads,
              "kv_heads": kv_heads or heads, "dim": dim, "causal": causal}
     args = session.args
-    key = pair_key(dict(shape, experiment=experiment, repeats=args.repeats, warmup_s=args.warmup,
-                        min_window_s=args.seconds))
+    set_tile(args.flash, tile)  # `standard` is not affected by it
+    key = pair_key(dict(shape, **tile_columns(tile), experiment=experiment, repeats=args.repeats,
+                        warmup_s=args.warmup, min_window_s=args.seconds))
     if key in session.done:
-        print(f"skip (finished): {experiment} {shape}", flush=True)
+        print(f"skip (finished): {experiment} {shape} tile={tile}", flush=True)
         return
 
     pair = []
     for backend in session.backends:
-        rows = run_backend(session, experiment, backend, shape)
+        rows = run_backend(session, experiment, backend, shape, tile)
         if rows is None:
             return  # nothing is saved, so the whole pair is redone next time
         pair += rows
@@ -313,7 +338,9 @@ def parse_args():
     p = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     p.add_argument("--flash", required=True, choices=["fa1", "fa2"],
                    help="FlashAttention version to compare with `standard`")
-    p.add_argument("--out", help="results CSV file, default: results/<flash>.csv")
+    p.add_argument("--tiles", action="store_true",
+                   help="run the tile size and warps experiment (patched FA-2 build)")
+    p.add_argument("--out", help="results CSV file, default: see the top of this file")
     p.add_argument("--repeats", type=int, default=10, help="runs of each configuration")
     p.add_argument("--warmup", type=float, default=5.0, help="seconds before each window")
     p.add_argument("--seconds", type=float, default=10.0, help="minimum measured window")
@@ -325,60 +352,78 @@ def main():
     args = parse_args()
     flash_attn_version(args.flash)  # stop now if the wrong environment is active
 
-    session = Session(args, args.out or os.path.join("results", args.flash + ".csv"))
+    name = "fa2_tiles.csv" if args.tiles else args.flash + ".csv"
+    session = Session(args, args.out or os.path.join("results", name))
 
-    # Experiment 1: sequence length x batch size, causal off and on
-    seqlens = (512, 1024, 2048, 4096, 8192, 16384, 32768)
-    batches = (1, 2, 4, 8, 16, 32)
-    causal_modes = (False, True)
-    heads, dim = 8, 64
-    for causal in causal_modes:
-        for seqlen in seqlens:
-            for batch in batches:
-                run_pair(session, "seqlen_batch", batch=batch, seqlen=seqlen, heads=heads,
-                         dim=dim, causal=causal)
+    if not args.tiles:
+        # Experiment 1: sequence length x batch size, causal off and on
+        seqlens = (512, 1024, 2048, 4096, 8192, 16384, 32768)
+        batches = (1, 2, 4, 8, 16, 32)
+        causal_modes = (False, True)
+        heads, dim = 8, 64
+        for causal in causal_modes:
+            for seqlen in seqlens:
+                for batch in batches:
+                    run_pair(session, "seqlen_batch", batch=batch, seqlen=seqlen, heads=heads,
+                             dim=dim, causal=causal, tile="default")
 
-    # Experiment 2: number of heads, causal off and on
-    heads_list = (1, 4, 8, 16, 32, 64)
-    causal_modes = (False, True)
-    batch, seqlen, dim = 8, 4096, 64
-    for causal in causal_modes:
-        for heads in heads_list:
-            run_pair(session, "heads", batch=batch, seqlen=seqlen, heads=heads, dim=dim,
-                     causal=causal)
+        # Experiment 2: number of heads, causal off and on
+        heads_list = (1, 4, 8, 16, 32, 64)
+        causal_modes = (False, True)
+        batch, seqlen, dim = 8, 4096, 64
+        for causal in causal_modes:
+            for heads in heads_list:
+                run_pair(session, "heads", batch=batch, seqlen=seqlen, heads=heads, dim=dim,
+                         causal=causal, tile="default")
 
-    # Experiment 3: head dimension, causal off and on
-    dims = (32, 64, 128)
-    causal_modes = (False, True)
-    batch, seqlen, heads = 8, 4096, 8
-    for causal in causal_modes:
+        # Experiment 3: head dimension, causal off and on
+        dims = (32, 64, 128)
+        causal_modes = (False, True)
+        batch, seqlen, heads = 8, 4096, 8
+        for causal in causal_modes:
+            for dim in dims:
+                run_pair(session, "dim", batch=batch, seqlen=seqlen, heads=heads, dim=dim,
+                         causal=causal, tile="default")
+
+        # Experiment 4: model shapes, each with its own causal mode and K/V heads
+        # Shape of ONE attention layer of each model: (heads, kv_heads, head dim, causal, max length).
+        models = {
+            "bert-base": (12, 12, 64, False, 512),
+            "modernbert-base": (12, 12, 64, False, 8192),
+            "gpt2-small": (12, 12, 64, True, 1024),
+            "gpt2-xl": (25, 25, 64, True, 1024),
+            "llama2-7b": (32, 32, 128, True, 4096),
+            "llama2-13b": (40, 40, 128, True, 4096),
+            "llama2-70b": (64, 8, 128, True, 4096),
+            "llama3.1-8b": (32, 8, 128, True, 131072),
+            "llama3.1-70b": (64, 8, 128, True, 131072),
+            "llama3.1-405b": (128, 8, 128, True, 131072),
+        }
+        seqlens = (512, 1024, 4096, 16384, 65536, 131072)  # those up to the model's maximum
+        batches = (1, 8)
+        for model, (heads, kv_heads, dim, causal, max_len) in models.items():
+            for seqlen in seqlens:
+                if seqlen > max_len:
+                    continue
+                for batch in batches:
+                    run_pair(session, model, batch=batch, seqlen=seqlen, heads=heads, dim=dim,
+                             causal=causal, kv_heads=kv_heads, tile="default")
+
+    else:
+        # Experiment 5: tile size and warps. The default is 128,128,4 for head dim 64 and
+        # 128,64,4 for head dim 128
+        tiles = ("64,64,4", "64,128,4", "64,256,4", "128,64,4", "128,128,4", "256,64,4",
+                 "128,64,2", "128,128,2", "128,64,8", "128,128,8")  # "M,N,warps"
+        seqlens = (512, 4096, 32768)
+        batches = (1, 8)
+        dims = (64, 128)
+        heads, causal = 8, True  # causal, as in LLMs
         for dim in dims:
-            run_pair(session, "dim", batch=batch, seqlen=seqlen, heads=heads, dim=dim,
-                     causal=causal)
-
-    # Experiment 4: model shapes, each with its own causal mode and K/V heads
-    # Shape of ONE attention layer of each model: (heads, kv_heads, head dim, causal, max length).
-    models = {
-        "bert-base": (12, 12, 64, False, 512),
-        "modernbert-base": (12, 12, 64, False, 8192),
-        "gpt2-small": (12, 12, 64, True, 1024),
-        "gpt2-xl": (25, 25, 64, True, 1024),
-        "llama2-7b": (32, 32, 128, True, 4096),
-        "llama2-13b": (40, 40, 128, True, 4096),
-        "llama2-70b": (64, 8, 128, True, 4096),
-        "llama3.1-8b": (32, 8, 128, True, 131072),
-        "llama3.1-70b": (64, 8, 128, True, 131072),
-        "llama3.1-405b": (128, 8, 128, True, 131072),
-    }
-    seqlens = (512, 1024, 4096, 16384, 65536, 131072)  # those up to the model's maximum
-    batches = (1, 8)
-    for model, (heads, kv_heads, dim, causal, max_len) in models.items():
-        for seqlen in seqlens:
-            if seqlen > max_len:
-                continue
-            for batch in batches:
-                run_pair(session, model, batch=batch, seqlen=seqlen, heads=heads, dim=dim,
-                         causal=causal, kv_heads=kv_heads)
+            for seqlen in seqlens:
+                for batch in batches:
+                    for tile in tiles:
+                        run_pair(session, "tiles", batch=batch, seqlen=seqlen, heads=heads,
+                                 dim=dim, causal=causal, tile=tile)
 
     if session.failed:
         raise SystemExit(f"{session.failed} pairs failed; see {session.errors} and run again")
