@@ -68,7 +68,7 @@ Nearly all runs were at the 250 W power cap, so energy followed time.
 ## Measurement notes
 
 - Energy is for the GPU board only, and includes idle power. `idle_power_w` is recorded.
-- Forward pass only, in fp16 except for Step 8. The shape sweeps are causal; model shapes use their model's own mask.
+- Forward pass in fp16, except Step 8 (bf16) and training in Step 10. The shape sweeps are causal; model shapes use their model's own mask.
 - fa1 and fa2 both use PyTorch 2.0.1 with CUDA 11.8. Each batch job runs `standard` and its own FlashAttention version.
 
 srun --partition=gpu --gres=gpu:a100:1 --nodes=1 --ntasks=1 --cpus-per-task=8 --mem=32G --time=02:00:00 --pty bash
@@ -175,7 +175,8 @@ Part of the same patched build, scripts and job as Step 4 (`run_fa2_tiles.slurm`
 ## Step 6: split-KV
 
 Experiment 7 in `measure.py` (and the matching block in `resources.py`), FA-2 only. It runs as part
-of `run_fa2.slurm` with the normal package: no patch or rebuild is needed.
+of `run_fa2.slurm` with the normal package: no patch or rebuild is needed. It covers prefill and
+decode (see Step 10).
 
 | `num_splits` | Meaning | How it is called |
 |---|---|---|
@@ -186,6 +187,8 @@ of `run_fa2.slurm` with the normal package: no patch or rebuild is needed.
 - With more than 1 split, FA-2 uses a different kernel (fixed tile 64 x 256 for head dimension 64,
   64 x 128 for 128) plus a second kernel that combines the partial results.
 - At length 512 there are only 2 or 4 key blocks, so larger numbers leave some splits empty.
+- In decode, appending to the cache uses the split-KV kernel even with 1 split; only more than 1
+  split adds the combine kernel.
 - A chosen tile (Steps 4-5) always runs with 1 split, and `num_splits` cannot be combined with it.
 - `default` does not record which number FA-2 chose. In the resources CSV, the kernel names show
   whether the split kernel ran, and `grid_blocks` the size of its grid.
@@ -210,3 +213,24 @@ Step 3 in `resources.py`.
 
 - `standard` computes all scores and then hides the masked ones, so it is not expected to get
   faster with the mask. FlashAttention can skip the blocks that are fully masked.
+
+## Step 10: prefill, decode and training
+
+Experiment 10 in `measure.py` (and the matching block in `resources.py`) runs as part of
+`run_fa1.slurm` and `run_fa2.slurm`; no rebuild is needed. The column is `phase`.
+
+| `phase` | What one call does | `seqlen` means |
+|---|---|---|
+| `prefill` | all tokens of the prompt attend at once (causal) | prompt length |
+| `decode` | one new token per sequence: add its K and V to the cache, attend with its query | cached keys, the new one included |
+| `training` | prefill followed by the backward pass (gradients of Q, K, V), no dropout | sequence length |
+
+- FA-2 appends to the cache inside its kernel (`flash_attn_with_kvcache`). FA-1 and `standard`
+  have no such kernel here, so the new K and V are copied first, and that copy is measured too.
+- For energy per generated token, divide a decode row's `joules_per_call` by `batch`.
+- The cost of the backward pass is a `training` row minus the matching `prefill` row. `standard`
+  keeps all scores for the backward pass, so expect it to run out of memory at long lengths.
+- Training uses FlashAttention's default kernels: tile and split settings are not allowed.
+- A decode step can be very short. The GPU may then wait for Python to launch the next call, so
+  the energy includes idle power: compare `sampled_power_w` with prefill and `idle_power_w`.
+- Results CSVs written before this step have fewer columns. Move them before running again.

@@ -52,7 +52,7 @@ For each step: implement -> review code -> add Slurm script -> run on HPRC -> ch
 ## Step 10: Prefill and decode
 - [ ] Prefill
 - [ ] Decode (with a key/value cache)
-- [ ] Forward and backward pass for training?
+- [ ] Forward and backward pass for training
 
 ## Step 11: Grouped-query attention
 - [ ] Fewer key/value heads than query heads (FA-2 only)

@@ -1,4 +1,4 @@
-"""Time, energy and power of one attention layer (forward pass).
+"""Time, energy and power of one attention layer (forward pass, or forward and backward).
 
     python measure.py --flash fa1      runs `standard` and `fa1`
     python measure.py --flash fa2      runs `standard` and `fa2`
@@ -32,7 +32,8 @@ DEVICE = "cuda"
 FIELDS = [
     "run_id", "timestamp", "gpu", "backend", "tile_m", "tile_n", "warps",
     "q_in_regs", "share_qk", "num_splits",
-    "precision", "experiment", "batch", "seqlen", "heads", "kv_heads", "dim", "causal", "repeats", "warmup_s",
+    "precision", "phase",
+    "experiment", "batch", "seqlen", "heads", "kv_heads", "dim", "causal", "repeats", "warmup_s",
     "min_window_s", "repeat", "status", "calls", "window_s",
     "ms_per_call", "total_energy_j", "joules_per_call", "avg_power_w", "sampled_power_w",
     "idle_power_w", "sm_clock_mhz",
@@ -42,7 +43,7 @@ FIELDS = [
 # One finished pair is identified by these columns
 PAIR_KEY = ["experiment", "batch", "seqlen", "heads", "kv_heads", "dim", "causal",
             "repeats", "warmup_s", "min_window_s", "tile_m", "tile_n", "warps",
-            "q_in_regs", "share_qk", "num_splits", "precision"]
+            "q_in_regs", "share_qk", "num_splits", "precision", "phase"]
 TRACE_FIELDS = ["t_s", "power_w", "sm_clock_mhz", "mem_clock_mhz", "temp_c", "throttle"]
 
 
@@ -83,9 +84,108 @@ def set_tile(flash, tile, q_in_regs=False, share_qk=False):
     os.environ["FA_TILE"] = choice
 
 
+def make_decode_kernel(backend, q, k, v, num_splits):
+    """One decode step: add the new token's K and V to the cache, then attend with its query.
+
+    q is (B, 1, H, D). k and v are (B, N, KV heads, D); their last position is the new token.
+    Every call writes that same position again, so every call does the same work.
+    """
+    batch, _, heads, dim = q.shape
+    seqlen, kv_heads = k.shape[1], k.shape[2]
+    k_new, v_new = k[:, -1:].clone(), v[:, -1:].clone()
+    k[:, -1:], v[:, -1:] = 0, 0  # the cache does not hold the new token yet
+
+    if backend == "standard":
+        q, k, v, k_new, v_new = (x.transpose(1, 2).contiguous() for x in (q, k, v, k_new, v_new))
+        if kv_heads != heads:
+            k, v, k_new, v_new = (x.repeat_interleave(heads // kv_heads, dim=1)
+                                  for x in (k, v, k_new, v_new))
+
+        def standard():
+            k[:, :, -1:] = k_new
+            v[:, :, -1:] = v_new
+            scores = torch.matmul(q, k.transpose(-1, -2)) / math.sqrt(dim)
+            return torch.matmul(torch.softmax(scores, dim=-1), v)
+
+        return standard
+
+    if backend == "fa2":  # FA-2 appends to the cache inside its kernel
+        from flash_attn import flash_attn_with_kvcache
+        cached = torch.full((batch,), seqlen - 1, dtype=torch.int32, device=DEVICE)
+        splits = 0 if num_splits == "default" else num_splits  # 0: FA-2 chooses
+        return lambda: flash_attn_with_kvcache(q, k, v, k=k_new, v=v_new, cache_seqlens=cached,
+                                               num_splits=splits)
+
+    # FA-1 has no KV cache: copy the new token in, then attend with one query per sequence
+    from flash_attn.flash_attn_interface import flash_attn_unpadded_func
+    q_flat = q.reshape(batch, heads, dim)
+    k_flat, v_flat = (x.view(batch * seqlen, heads, dim) for x in (k, v))
+    cu_q = torch.arange(batch + 1, device=DEVICE, dtype=torch.int32)
+    cu_k = torch.arange(0, (batch + 1) * seqlen, seqlen, device=DEVICE, dtype=torch.int32)
+
+    def fa1():
+        k[:, -1:] = k_new
+        v[:, -1:] = v_new
+        return flash_attn_unpadded_func(q_flat, k_flat, v_flat, cu_q, cu_k, 1, seqlen, 0.0)
+
+    return fa1
+
+
+def make_training_kernel(backend, q, k, v, grad, causal):
+    """One forward and backward pass, without dropout.
+
+    q, k, v and grad (the gradient arriving at the output) are (B, N, heads, D). The function
+    returns the output and the gradients of q, k and v.
+    """
+    batch, seqlen, heads, dim = q.shape
+    kv_heads = k.shape[2]
+    if backend == "standard":
+        q, k, v, grad = (x.transpose(1, 2).contiguous() for x in (q, k, v, grad))  # (B, H, N, D)
+        future = None
+        if causal:
+            future = torch.ones(seqlen, seqlen, dtype=torch.bool, device=DEVICE).triu(1)
+
+        def forward():
+            kk, vv = k, v
+            if kv_heads != heads:  # inside the graph, so gradients reach the original K and V
+                kk, vv = (x.repeat_interleave(heads // kv_heads, dim=1) for x in (k, v))
+            scores = torch.matmul(q, kk.transpose(-1, -2)) / math.sqrt(dim)
+            if future is not None:
+                scores.masked_fill_(future, float("-inf"))
+            return torch.matmul(torch.softmax(scores, dim=-1), vv)
+
+    elif backend == "fa2":
+        from flash_attn import flash_attn_func
+
+        def forward():
+            return flash_attn_func(q, k, v, causal=causal)
+
+    else:
+        from flash_attn.flash_attn_interface import flash_attn_unpadded_func
+        q, k, v, grad = (x.reshape(batch * seqlen, heads, dim) for x in (q, k, v, grad))
+        cu = torch.arange(0, (batch + 1) * seqlen, seqlen, device=DEVICE, dtype=torch.int32)
+
+        def forward():
+            return flash_attn_unpadded_func(q, k, v, cu, cu, seqlen, seqlen, 0.0, causal=causal)
+
+    for x in (q, k, v):
+        x.requires_grad_()
+
+    def training():
+        out = forward()
+        return (out, *torch.autograd.grad(out, (q, k, v), grad))
+
+    return training
+
+
 def make_kernel(backend, batch, seqlen, heads, dim, kv_heads=None, causal=False,
-                num_splits="default", precision="fp16"):
-    """Create the inputs once and return a function that runs attention once."""
+                num_splits="default", precision="fp16", phase="prefill"):
+    """Create the inputs once and return a function that runs attention once.
+
+    phase "prefill": all `seqlen` tokens attend at once.
+    phase "decode": one new token per sequence attends to `seqlen` cached keys, its own included.
+    phase "training": like prefill, followed by the backward pass.
+    """
     kv_heads = kv_heads or heads
     if heads % kv_heads:
         raise ValueError("heads must be a multiple of kv_heads")
@@ -94,10 +194,15 @@ def make_kernel(backend, batch, seqlen, heads, dim, kv_heads=None, causal=False,
     flash_attn_version(backend)
     dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}[precision]
 
-    def rand(n_heads):
-        return torch.randn(batch, seqlen, n_heads, dim, device=DEVICE, dtype=dtype)
+    def rand(n_heads, length=seqlen):
+        return torch.randn(batch, length, n_heads, dim, device=DEVICE, dtype=dtype)
 
-    q, k, v = rand(heads), rand(kv_heads), rand(kv_heads)
+    q_len = 1 if phase == "decode" else seqlen
+    q, k, v = rand(heads, q_len), rand(kv_heads), rand(kv_heads)
+    if phase == "decode":
+        return make_decode_kernel(backend, q, k, v, num_splits)
+    if phase == "training":
+        return make_training_kernel(backend, q, k, v, rand(heads), causal)
     if backend == "standard":
         q, k, v = (x.transpose(1, 2).contiguous() for x in (q, k, v))  # (B, H, N, D)
         if kv_heads != heads:  # copy each K/V head for its group of query heads, once
@@ -285,7 +390,7 @@ class Session:
 
 
 def run_backend(session, experiment, backend, shape, tile, q_in_regs, share_qk, num_splits,
-                precision):
+                precision, phase):
     """Rows for all repeats of one backend, or None after an unexpected error."""
     args = session.args
     rows = []
@@ -296,13 +401,15 @@ def run_backend(session, experiment, backend, shape, tile, q_in_regs, share_qk, 
                    timestamp=datetime.datetime.now().isoformat(timespec="seconds"),
                    gpu=session.gpu,
                    **tile_columns(tile, q_in_regs, share_qk, num_splits), precision=precision,
+                   phase=phase,
                    backend=backend, experiment=experiment, repeats=args.repeats,
                    warmup_s=args.warmup, min_window_s=args.seconds,
                    repeat=repeat, idle_power_w=session.idle_w, status="ok")
         kernel = error = None
         try:
             # `standard` ignores num_splits
-            kernel = make_kernel(backend, **shape, num_splits=num_splits, precision=precision)
+            kernel = make_kernel(backend, **shape, num_splits=num_splits, precision=precision,
+                                 phase=phase)
             metrics, samples = measure(session.handle, kernel, args.warmup, args.seconds)
             row.update(metrics)
             write_trace(os.path.join(session.traces, run_id + ".csv"), samples)
@@ -324,7 +431,7 @@ def run_backend(session, experiment, backend, shape, tile, q_in_regs, share_qk, 
             return None
         rows.append(row)
         print(f"{experiment} {backend} {shape} tile={tile} q_in_regs={q_in_regs} "
-              f"share_qk={share_qk} num_splits={num_splits} {precision} repeat={repeat} {row['status']} "
+              f"share_qk={share_qk} num_splits={num_splits} {precision} {phase} repeat={repeat} {row['status']} "
               f"{row.get('joules_per_call', '')}", flush=True)
         if row["status"] != "ok":
             break
@@ -333,7 +440,7 @@ def run_backend(session, experiment, backend, shape, tile, q_in_regs, share_qk, 
 
 def run_pair(session, experiment, batch, seqlen, heads, dim, causal, kv_heads=None,
              tile="default", q_in_regs=False, share_qk=False, num_splits="default",
-             precision="fp16"):
+             precision="fp16", phase="prefill"):
     """Measure `standard` and FlashAttention for one configuration, then save both."""
     shape = {"batch": batch, "seqlen": seqlen, "heads": heads,
              "kv_heads": kv_heads or heads, "dim": dim, "causal": causal}
@@ -341,8 +448,14 @@ def run_pair(session, experiment, batch, seqlen, heads, dim, causal, kv_heads=No
     if num_splits != "default" and (args.flash != "fa2" or tile != "default"):
         raise SystemExit("num_splits needs --flash fa2 and the default tile (split-KV has its "
                          "own tile sizes)")
+    if phase == "decode" and (causal or tile != "default"):
+        raise SystemExit("decode needs causal=False (its one query sees every key) and the "
+                         "default tile")
+    if phase == "training" and (tile != "default" or num_splits != "default"):
+        raise SystemExit("training needs the default tile and num_splits: the backward kernels "
+                         "are not affected by these settings")
     set_tile(args.flash, tile, q_in_regs, share_qk)  # `standard` is not affected by it
-    columns = dict(tile_columns(tile, q_in_regs, share_qk, num_splits), precision=precision)
+    columns = dict(tile_columns(tile, q_in_regs, share_qk, num_splits), precision=precision, phase=phase)
     key = pair_key(dict(shape, **columns, experiment=experiment, repeats=args.repeats,
                         warmup_s=args.warmup, min_window_s=args.seconds))
     if key in session.done:
@@ -352,7 +465,7 @@ def run_pair(session, experiment, batch, seqlen, heads, dim, causal, kv_heads=No
     pair = []
     for backend in session.backends:
         rows = run_backend(session, experiment, backend, shape, tile, q_in_regs, share_qk,
-                           num_splits, precision)
+                           num_splits, precision, phase)
         if rows is None:
             return  # nothing is saved, so the whole pair is redone next time
         pair += rows
@@ -431,20 +544,23 @@ def main():
 
         # Experiment 7 (FA-2 only): split-KV off (1), a chosen number of splits, and FA-2's own
         # choice. Batch 1 and few heads, where the normal kernel can have too few thread blocks
-        # to keep all SMs busy
+        # to keep all SMs busy. Prefill and decode; for decode, seqlen is the number of cached keys
         if args.flash == "fa2":
+            phases = ("prefill", "decode")
             splits = ("default", 1, 2, 4, 8, 16, 32)
             seqlens = (512, 32768)
             heads_list = (1, 8)
             dims = (64, 128)
-            batch, causal = 1, True
+            batch = 1
             for dim in dims:
                 for seqlen in seqlens:
                     for heads in heads_list:
-                        for num_splits in splits:
-                            run_pair(session, "split_kv", batch=batch, seqlen=seqlen,
-                                     heads=heads, dim=dim, causal=causal, tile="default",
-                                     num_splits=num_splits)
+                        for phase in phases:
+                            causal = phase == "prefill"  # in decode, the one query sees every key
+                            for num_splits in splits:
+                                run_pair(session, "split_kv", batch=batch, seqlen=seqlen,
+                                         heads=heads, dim=dim, causal=causal, tile="default",
+                                         num_splits=num_splits, phase=phase)
 
         # Experiment 8: precision. fp16 and bf16 are the two data types FlashAttention accepts
         precisions = ("fp16", "bf16")
@@ -471,6 +587,21 @@ def main():
                     for causal in causal_modes:
                         run_pair(session, "causal_mask", batch=batch, seqlen=seqlen, heads=heads,
                                  dim=dim, causal=causal, tile="default")
+
+        # Experiment 10: prefill, decode and training (forward and backward). seqlen is the
+        # sequence length; for decode it is the number of cached keys
+        phases = ("prefill", "decode", "training")
+        seqlens = (512, 32768)
+        batches = (1, 8)
+        dims = (64, 128)
+        heads = 8
+        for dim in dims:
+            for seqlen in seqlens:
+                for batch in batches:
+                    for phase in phases:
+                        causal = phase != "decode"  # in decode, the one query sees every key
+                        run_pair(session, "phases", batch=batch, seqlen=seqlen,
+                                 heads=heads, dim=dim, causal=causal, tile="default", phase=phase)
 
     else:
         # Experiment 5: tile size and warps. The default is 128,128,4 for head dim 64 and
