@@ -459,6 +459,19 @@ def main():
                         run_pair(session, "precision", batch=batch, seqlen=seqlen, heads=heads,
                                  dim=dim, causal=causal, tile="default", precision=precision)
 
+        # Experiment 9: causal mask off and on, same shapes
+        causal_modes = (False, True)
+        seqlens = (512, 32768)
+        batches = (1, 8)
+        dims = (64, 128)
+        heads = 8
+        for dim in dims:
+            for seqlen in seqlens:
+                for batch in batches:
+                    for causal in causal_modes:
+                        run_pair(session, "causal_mask", batch=batch, seqlen=seqlen, heads=heads,
+                                 dim=dim, causal=causal, tile="default")
+
     else:
         # Experiment 5: tile size and warps. The default is 128,128,4 for head dim 64 and
         # 128,64,4 for head dim 128

@@ -201,3 +201,12 @@ It runs as part of `run_fa1.slurm` and `run_fa2.slurm`; no rebuild is needed.
   usually quantize the weights (and sometimes the stored K/V); their attention is still computed
   on 16-bit values with these kernels.
 - Results CSVs written before this step have fewer columns. Move them before running again.
+
+## Step 9: causal mask
+
+Experiment 9 in `measure.py` measures the same shapes with the causal mask off and on. It runs as
+part of `run_fa1.slurm` and `run_fa2.slurm`. The matching resource results are already part of
+Step 3 in `resources.py`.
+
+- `standard` computes all scores and then hides the masked ones, so it is not expected to get
+  faster with the mask. FlashAttention can skip the blocks that are fully masked.
