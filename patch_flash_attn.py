@@ -1,6 +1,6 @@
 """Patch the FlashAttention 2.5.6 source so tile size and warps can be chosen at run time. After building,
-FA_TILE="M,N,warps" selects one of TILES for the forward pass (head dimension 64
-or 128, no dropout). Without FA_TILE the package behaves as before. Used by setup_fa2_tiles.sh.
+FA_TILE="M,N,warps,q_in_regs,share_qk" (the last two 0 or 1) selects one of CONFIGS
+for the forward pass (head dimension 64 or 128, no dropout). Without FA_TILE the package behaves as before. Used by setup_fa2_tiles.sh.
 """
 import os
 import sys
@@ -10,9 +10,16 @@ TILES = [
     (64, 64, 4), (64, 128, 4), (64, 256, 4), (128, 64, 4), (128, 128, 4), (256, 64, 4),
     (128, 64, 2), (128, 128, 2), (128, 64, 8), (128, 128, 8),
 ]
+# These tiles are also compiled with Q in registers, and with Q/K sharing memory (which keeps Q
+# in registers too)
+SMEM_MODE_TILES = [(64, 64, 4), (128, 64, 4), (128, 128, 4)]
+
+# (M, N, warps, q_in_regs, share_qk)
+CONFIGS = [tile + (0, 0) for tile in TILES]
+CONFIGS += [tile + mode for tile in SMEM_MODE_TILES for mode in ((1, 0), (1, 1))]
 
 LAUNCHER = r"""
-// ---- energy study: tile size and warps chosen at run time with FA_TILE="M,N,warps" ----
+// ---- energy study: kernel chosen with FA_TILE="M,N,warps,q_in_regs,share_qk" ----
 template<typename Kernel_traits, bool Is_causal>
 void run_flash_fwd_tile(Flash_fwd_params &params, cudaStream_t stream) {
     constexpr size_t smem_size = Kernel_traits::kSmemSize;
@@ -32,8 +39,9 @@ void run_flash_fwd_tile(Flash_fwd_params &params, cudaStream_t stream) {
 
 template<typename T, int Headdim>
 void run_flash_fwd_chosen_tile(const char *tile, Flash_fwd_params &params, cudaStream_t stream) {
-    int m = 0, n = 0, warps = 0;
-    TORCH_CHECK(std::sscanf(tile, "%d,%d,%d", &m, &n, &warps) == 3, "FA_TILE must be M,N,warps");
+    int m = 0, n = 0, warps = 0, q_regs = 0, share = 0;
+    TORCH_CHECK(std::sscanf(tile, "%d,%d,%d,%d,%d", &m, &n, &warps, &q_regs, &share) == 5,
+                "FA_TILE must be M,N,warps,q_in_regs,share_qk");
     const bool is_local = (params.window_size_left >= 0 || params.window_size_right >= 0) && !params.is_causal;
     TORCH_CHECK(params.p_dropout == 1.f && params.d == Headdim && params.p_ptr == nullptr
                 && params.alibi_slopes_ptr == nullptr && !is_local,
@@ -46,8 +54,8 @@ void run_flash_fwd_chosen_tile(const char *tile, Flash_fwd_params &params, cudaS
 
 """
 
-CASE = """        if (m == {m} && n == {n} && warps == {w}) {{
-            run_flash_fwd_tile<Flash_fwd_kernel_traits<Headdim, {m}, {n}, {w}, false, false, T>, Is_causal>(params, stream);
+CASE = """        if (m == {m} && n == {n} && warps == {w} && q_regs == {q} && share == {s}) {{
+            run_flash_fwd_tile<Flash_fwd_kernel_traits<Headdim, {m}, {n}, {w}, {cq}, {cs}, T>, Is_causal>(params, stream);
             return;
         }}"""
 
@@ -81,7 +89,9 @@ def edit(path, old, new):
 def main():
     root = sys.argv[1]
     launch = os.path.join(root, "csrc/flash_attn/src/flash_fwd_launch_template.h")
-    cases = "\n".join(CASE.format(m=m, n=n, w=w) for m, n, w in TILES)
+    cpp = ("false", "true")
+    cases = "\n".join(CASE.format(m=m, n=n, w=w, q=q, s=s, cq=cpp[q], cs=cpp[s])
+                      for m, n, w, q, s in CONFIGS)
     first = "template<typename T>\nvoid run_mha_fwd_hdim32("
     edit(launch, first, LAUNCHER.replace("@CASES@", cases).lstrip("\n") + first)
     for dim in (64, 128):
@@ -101,8 +111,8 @@ def main():
 
     # Lets the Python scripts check that this is the patched build
     with open(os.path.join(root, "flash_attn/__init__.py"), "a") as f:
-        f.write(f"\nTILE_CHOICES = {[f'{m},{n},{w}' for m, n, w in TILES]}\n")
-    print(f"patched {root}: {len(TILES)} tile choices")
+        f.write(f"\nTILE_CHOICES = {[','.join(map(str, c)) for c in CONFIGS]}\n")
+    print(f"patched {root}: {len(CONFIGS)} kernel configurations")
 
 
 if __name__ == "__main__":

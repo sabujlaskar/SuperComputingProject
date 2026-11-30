@@ -2,7 +2,7 @@
 
 Usage (on a GPU node): python verify.py standard|fa1|fa2
 Cases: non-causal, causal, grouped-query (not FA-1), head dimension 128 and an uneven length.
-In the patched FA-2 build (venv_fa2_tiles), every tile choice is checked too.
+In the patched FA-2 build (venv_fa2_tiles), every compiled configuration is checked too.
 """
 import math
 import re
@@ -51,7 +51,7 @@ def check(backend, shape):
 
 
 def tile_choices(backend):
-    """The default, plus the tiles compiled into a patched FA-2."""
+    """The default, plus the configurations compiled into a patched FA-2."""
     if backend != "fa2":
         return ["default"]
     import flash_attn
@@ -63,8 +63,12 @@ def main():
     if backend != "standard":
         print("flash_attn", measure.flash_attn_version(backend))
     failed = False
-    for tile in tile_choices(backend):
-        measure.set_tile(backend, tile)
+    for choice in tile_choices(backend):
+        tile, q_in_regs, share_qk = choice, False, False
+        if choice != "default":  # "M,N,warps,q_in_regs,share_qk"
+            tile = choice.rsplit(",", 2)[0]
+            q_in_regs, share_qk = (flag == "1" for flag in choice.split(",")[3:])
+        measure.set_tile(backend, tile, q_in_regs, share_qk)
         for name, changes in CASES.items():
             shape = dict(BASE, **changes)
             if backend == "fa1" and shape["kv_heads"] != shape["heads"]:
@@ -76,14 +80,16 @@ def main():
                 kernel()
                 torch.cuda.synchronize()
             names = [e.key for e in prof.key_averages() if "fmha" in e.key or "flash_" in e.key]
-            if tile != "default":  # the kernel that ran must have the requested head dim, M, N and warps
+            if choice != "default":  # the kernel that ran must have the requested template values
                 wanted = r"Flash_fwd_kernel_traits<" + "".join(
                     rf"\D*{number}," for number in [shape["dim"], *tile.split(",")])
+                for flag in (q_in_regs, share_qk):  # printed as true/false or (bool)1/(bool)0
+                    wanted += rf"\s*(?:{str(flag).lower()}|\(bool\){int(flag)}),"
                 ok = ok and any(re.search(wanted, n) for n in names)
             failed |= not ok
-            label = name if tile == "default" else f"tile {tile}, {name}"
+            label = name if choice == "default" else f"config {choice}, {name}"
             print(f"{'PASS' if ok else 'FAIL'} {label}: relative error {error:.2e}")
-            if tile == "default" or not ok:
+            if choice == "default" or not ok:
                 for n in names:
                     print("     kernel:", n)
     if failed:

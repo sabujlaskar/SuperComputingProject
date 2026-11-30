@@ -23,7 +23,7 @@ Nearly all runs were at the 250 W power cap, so energy followed time.
 
 **Code written, not yet run on a GPU**
 - Steps 1 and 2 (`measure.py`): time, energy, power, clocks, temperature and throttling over
-  sequence length, batch size, heads, head dimension, causal mask and model attention shapes.
+  sequence length, batch size, heads, head dimension and model attention shapes.
 - Step 3 (`resources.py`): shared memory, registers, blocks per SM, occupancy and Tensor Core
   utilization of the default kernels.
 
@@ -68,7 +68,7 @@ Nearly all runs were at the 250 W power cap, so energy followed time.
 ## Measurement notes
 
 - Energy is for the GPU board only, and includes idle power. `idle_power_w` is recorded.
-- Forward pass only, fp16, with the causal mask off and on.
+- Forward pass only, fp16. The shape sweeps are causal; model shapes use their model's own mask.
 - fa1 and fa2 both use PyTorch 2.0.1 with CUDA 11.8. Each batch job runs `standard` and its own FlashAttention version.
 
 srun --partition=gpu --gres=gpu:a100:1 --nodes=1 --ntasks=1 --cpus-per-task=8 --mem=32G --time=02:00:00 --pty bash
@@ -126,8 +126,8 @@ are the loops in `main()` of `resources.py`. Finished configurations are skipped
 
 ## Step 4: tile size and warps
 
-FlashAttention fixes tile M, tile N and warps when it is compiled. `patch_flash_attn.py` adds 10
-combinations to the FA-2 source, and `FA_TILE="M,N,warps"` picks one at run time (forward pass,
+FlashAttention fixes tile M, tile N and warps when it is compiled. `patch_flash_attn.py` adds 16
+configurations to the FA-2 source (10 tile and warp choices, plus Step 5's), and `FA_TILE="M,N,warps,q_in_regs,share_qk"` picks one at run time (forward pass,
 head dimension 64 or 128, no dropout). It lives in its own environment, so `venv_fa2` stays
 unmodified.
 
@@ -145,7 +145,8 @@ ran really has the requested M, N and warps. It then runs `resources.py --flash 
 and `measure.py --flash fa2 --tiles`. The shapes and tiles are variables in `main()` of each script
 (keep the two tile lists the same). To add a combination, edit `TILES` in `patch_flash_attn.py`, build again and add it to both lists.
 
-- `tile_m`, `tile_n`, `warps` say `default` when FlashAttention chose the tile itself (Steps 1-3).
+- `tile_m`, `tile_n`, `warps`, `q_in_regs`, `share_qk` say `default` when FlashAttention chose the
+  kernel itself (Steps 1-3).
   Each tile is saved as a pair with its own `standard` measurement, which carries the same
   tile values although the tile does not affect it.
 - Choosing a tile switches split-KV off, so compare tiles with each other, not with the Step 1-2
@@ -153,5 +154,20 @@ and `measure.py --flash fa2 --tiles`. The shapes and tiles are variables in `mai
 - The default tile is 128 x 128, 4 warps for head dimension 64, and 128 x 64, 4 warps for 128.
 - The patched build is compiled for the A100 only.
 - The tile experiment is causal only.
-- Energy runs take about 10 hours by a rough estimate; resubmit if a job stops early.
 - Results CSVs written before this step have fewer columns. Move them before running again.
+
+## Step 5: Q in registers and shared Q/K memory
+
+Part of the same patched build, scripts and job as Step 4 (`run_fa2_tiles.slurm`), as Experiment 6.
+
+| `q_in_regs` | `share_qk` | Where Q and K are |
+|---|---|---|
+| False | False | both in shared memory |
+| True | False | Q is copied to registers; its shared memory stays allocated |
+| True | True | Q is copied to registers, then K and V reuse its shared memory |
+
+- Compiled for tiles 64x64, 128x64 and 128x128 with 4 warps (`SMEM_MODE_TILES`).
+- `share_qk` without `q_in_regs` is not a separate mode, so the scripts refuse it.
+- Experiments 5 and 6 together take about 6 hours (5 repeats) by a rough estimate, plus the resource part. If
+  the job stops at the time limit, submit it again.
+- After changing `patch_flash_attn.py`, delete `venv_fa2_tiles` and run `setup_fa2_tiles.sh` again.

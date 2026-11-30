@@ -3,7 +3,7 @@
     python measure.py --flash fa1      runs `standard` and `fa1`
     python measure.py --flash fa2      runs `standard` and `fa2`
     python measure.py --flash fa2 --tiles
-                                       tile size and warps (environment venv_fa2_tiles)
+                                       tiles, warps and shared-memory modes (venv_fa2_tiles)
     python measure.py --help           all options
 
 The matching environment (venv_fa1 or venv_fa2) must be active. The experiments are the
@@ -31,7 +31,7 @@ DEVICE = "cuda"
 
 FIELDS = [
     "run_id", "timestamp", "gpu", "backend", "tile_m", "tile_n", "warps",
-    "experiment", "batch", "seqlen", "heads", "kv_heads", "dim", "causal", "repeats", "warmup_s",
+    "q_in_regs", "share_qk", "experiment", "batch", "seqlen", "heads", "kv_heads", "dim", "causal", "repeats", "warmup_s",
     "min_window_s", "repeat", "status", "calls", "window_s",
     "ms_per_call", "total_energy_j", "joules_per_call", "avg_power_w", "sampled_power_w",
     "idle_power_w", "sm_clock_mhz",
@@ -40,7 +40,8 @@ FIELDS = [
 ]
 # One finished pair is identified by these columns
 PAIR_KEY = ["experiment", "batch", "seqlen", "heads", "kv_heads", "dim", "causal",
-            "repeats", "warmup_s", "min_window_s", "tile_m", "tile_n", "warps"]
+            "repeats", "warmup_s", "min_window_s", "tile_m", "tile_n", "warps",
+            "q_in_regs", "share_qk"]
 TRACE_FIELDS = ["t_s", "power_w", "sm_clock_mhz", "mem_clock_mhz", "temp_c", "throttle"]
 
 
@@ -54,24 +55,30 @@ def flash_attn_version(backend):
     return version
 
 
-def tile_columns(tile):
-    """CSV columns for a tile: "M,N,warps", or "default" for FlashAttention's own choice."""
-    values = ("default",) * 3 if tile == "default" else tile.split(",")
-    return dict(zip(("tile_m", "tile_n", "warps"), values))
+def tile_columns(tile, q_in_regs=False, share_qk=False):
+    """CSV columns of a kernel configuration; all say "default" when FlashAttention chose it."""
+    names = ("tile_m", "tile_n", "warps", "q_in_regs", "share_qk")
+    values = ("default",) * 5 if tile == "default" else (*tile.split(","), q_in_regs, share_qk)
+    return dict(zip(names, values))
 
 
-def set_tile(flash, tile):
-    """Select the tile for the next FlashAttention calls."""
+def set_tile(flash, tile, q_in_regs=False, share_qk=False):
+    """Select the kernel for the next FlashAttention calls. tile is "M,N,warps" or "default"."""
+    if share_qk and not q_in_regs:
+        raise SystemExit("share_qk needs q_in_regs: FlashAttention keeps Q in registers when sharing")
     if tile == "default":
+        if q_in_regs:
+            raise SystemExit("q_in_regs and share_qk need an explicit tile, not the default")
         os.environ.pop("FA_TILE", None)  # unchanged FlashAttention
         return
-    # Any other tile needs the patched build; the normal package would silently ignore it
+    # Any other choice needs the patched build; the normal package would silently ignore it
     if flash == "fa2":
         import flash_attn
-    if flash != "fa2" or tile not in getattr(flash_attn, "TILE_CHOICES", []):
-        raise SystemExit(f"tile {tile} needs the patched FA-2 build (venv_fa2_tiles) "
-                         "with this tile compiled; see patch_flash_attn.py")
-    os.environ["FA_TILE"] = tile
+    choice = f"{tile},{int(q_in_regs)},{int(share_qk)}"
+    if flash != "fa2" or choice not in getattr(flash_attn, "TILE_CHOICES", []):
+        raise SystemExit(f"{choice} (M,N,warps,q_in_regs,share_qk) needs the patched FA-2 build "
+                         "(venv_fa2_tiles) with it compiled; see patch_flash_attn.py")
+    os.environ["FA_TILE"] = choice
 
 
 def make_kernel(backend, batch, seqlen, heads, dim, kv_heads=None, causal=False):
@@ -268,7 +275,7 @@ class Session:
         print(f"ERROR, pair not saved: {row['backend']} {pair_key(row)}: {message}", flush=True)
 
 
-def run_backend(session, experiment, backend, shape, tile):
+def run_backend(session, experiment, backend, shape, tile, q_in_regs, share_qk):
     """Rows for all repeats of one backend, or None after an unexpected error."""
     args = session.args
     rows = []
@@ -277,7 +284,8 @@ def run_backend(session, experiment, backend, shape, tile):
         run_id = f"{experiment}_{session.counts[experiment]}"
         row = dict(shape, run_id=run_id,
                    timestamp=datetime.datetime.now().isoformat(timespec="seconds"),
-                   gpu=session.gpu, **tile_columns(tile),
+                   gpu=session.gpu,
+                   **tile_columns(tile, q_in_regs, share_qk),
                    backend=backend, experiment=experiment, repeats=args.repeats,
                    warmup_s=args.warmup, min_window_s=args.seconds,
                    repeat=repeat, idle_power_w=session.idle_w, status="ok")
@@ -304,7 +312,8 @@ def run_backend(session, experiment, backend, shape, tile):
         if error:
             return None
         rows.append(row)
-        print(f"{experiment} {backend} {shape} tile={tile} repeat={repeat} {row['status']} "
+        print(f"{experiment} {backend} {shape} tile={tile} q_in_regs={q_in_regs} "
+              f"share_qk={share_qk} repeat={repeat} {row['status']} "
               f"{row.get('joules_per_call', '')}", flush=True)
         if row["status"] != "ok":
             break
@@ -312,21 +321,22 @@ def run_backend(session, experiment, backend, shape, tile):
 
 
 def run_pair(session, experiment, batch, seqlen, heads, dim, causal, kv_heads=None,
-             tile="default"):
+             tile="default", q_in_regs=False, share_qk=False):
     """Measure `standard` and FlashAttention for one configuration, then save both."""
     shape = {"batch": batch, "seqlen": seqlen, "heads": heads,
              "kv_heads": kv_heads or heads, "dim": dim, "causal": causal}
     args = session.args
-    set_tile(args.flash, tile)  # `standard` is not affected by it
-    key = pair_key(dict(shape, **tile_columns(tile), experiment=experiment, repeats=args.repeats,
+    set_tile(args.flash, tile, q_in_regs, share_qk)  # `standard` is not affected by it
+    columns = tile_columns(tile, q_in_regs, share_qk)
+    key = pair_key(dict(shape, **columns, experiment=experiment, repeats=args.repeats,
                         warmup_s=args.warmup, min_window_s=args.seconds))
     if key in session.done:
-        print(f"skip (finished): {experiment} {shape} tile={tile}", flush=True)
+        print(f"skip (finished): {experiment} {shape} {columns}", flush=True)
         return
 
     pair = []
     for backend in session.backends:
-        rows = run_backend(session, experiment, backend, shape, tile)
+        rows = run_backend(session, experiment, backend, shape, tile, q_in_regs, share_qk)
         if rows is None:
             return  # nothing is saved, so the whole pair is redone next time
         pair += rows
@@ -339,9 +349,9 @@ def parse_args():
     p.add_argument("--flash", required=True, choices=["fa1", "fa2"],
                    help="FlashAttention version to compare with `standard`")
     p.add_argument("--tiles", action="store_true",
-                   help="run the tile size and warps experiment (patched FA-2 build)")
+                   help="run the tile, warps and shared-memory experiments (patched FA-2 build)")
     p.add_argument("--out", help="results CSV file, default: see the top of this file")
-    p.add_argument("--repeats", type=int, default=10, help="runs of each configuration")
+    p.add_argument("--repeats", type=int, default=5, help="runs of each configuration")
     p.add_argument("--warmup", type=float, default=5.0, help="seconds before each window")
     p.add_argument("--seconds", type=float, default=10.0, help="minimum measured window")
 
@@ -356,34 +366,28 @@ def main():
     session = Session(args, args.out or os.path.join("results", name))
 
     if not args.tiles:
-        # Experiment 1: sequence length x batch size, causal off and on
+        # Experiment 1: sequence length x batch size (causal)
         seqlens = (512, 1024, 2048, 4096, 8192, 16384, 32768)
         batches = (1, 2, 4, 8, 16, 32)
-        causal_modes = (False, True)
-        heads, dim = 8, 64
-        for causal in causal_modes:
-            for seqlen in seqlens:
-                for batch in batches:
-                    run_pair(session, "seqlen_batch", batch=batch, seqlen=seqlen, heads=heads,
-                             dim=dim, causal=causal, tile="default")
+        heads, dim, causal = 8, 64, True
+        for seqlen in seqlens:
+            for batch in batches:
+                run_pair(session, "seqlen_batch", batch=batch, seqlen=seqlen, heads=heads,
+                         dim=dim, causal=causal, tile="default")
 
-        # Experiment 2: number of heads, causal off and on
+        # Experiment 2: number of heads (causal)
         heads_list = (1, 4, 8, 16, 32, 64)
-        causal_modes = (False, True)
-        batch, seqlen, dim = 8, 4096, 64
-        for causal in causal_modes:
-            for heads in heads_list:
-                run_pair(session, "heads", batch=batch, seqlen=seqlen, heads=heads, dim=dim,
-                         causal=causal, tile="default")
+        batch, seqlen, dim, causal = 8, 4096, 64, True
+        for heads in heads_list:
+            run_pair(session, "heads", batch=batch, seqlen=seqlen, heads=heads, dim=dim,
+                     causal=causal, tile="default")
 
-        # Experiment 3: head dimension, causal off and on
+        # Experiment 3: head dimension (causal)
         dims = (32, 64, 128)
-        causal_modes = (False, True)
-        batch, seqlen, heads = 8, 4096, 8
-        for causal in causal_modes:
-            for dim in dims:
-                run_pair(session, "dim", batch=batch, seqlen=seqlen, heads=heads, dim=dim,
-                         causal=causal, tile="default")
+        batch, seqlen, heads, causal = 8, 4096, 8, True
+        for dim in dims:
+            run_pair(session, "dim", batch=batch, seqlen=seqlen, heads=heads, dim=dim,
+                     causal=causal, tile="default")
 
         # Experiment 4: model shapes, each with its own causal mode and K/V heads
         # Shape of ONE attention layer of each model: (heads, kv_heads, head dim, causal, max length).
@@ -414,7 +418,7 @@ def main():
         # 128,64,4 for head dim 128
         tiles = ("64,64,4", "64,128,4", "64,256,4", "128,64,4", "128,128,4", "256,64,4",
                  "128,64,2", "128,128,2", "128,64,8", "128,128,8")  # "M,N,warps"
-        seqlens = (512, 4096, 32768)
+        seqlens = (512, 32768)
         batches = (1, 8)
         dims = (64, 128)
         heads, causal = 8, True  # causal, as in LLMs
@@ -424,6 +428,22 @@ def main():
                     for tile in tiles:
                         run_pair(session, "tiles", batch=batch, seqlen=seqlen, heads=heads,
                                  dim=dim, causal=causal, tile=tile)
+
+        # Experiment 6: Q in registers and shared Q/K memory
+        tiles = ("64,64,4", "128,64,4", "128,128,4")
+        modes = ((False, False), (True, False), (True, True))  # (q_in_regs, share_qk)
+        seqlens = (512, 32768)
+        batches = (1, 8)
+        dims = (64, 128)
+        heads, causal = 8, True
+        for dim in dims:
+            for seqlen in seqlens:
+                for batch in batches:
+                    for tile in tiles:
+                        for q_in_regs, share_qk in modes:
+                            run_pair(session, "smem_modes", batch=batch, seqlen=seqlen,
+                                     heads=heads, dim=dim, causal=causal, tile=tile,
+                                     q_in_regs=q_in_regs, share_qk=share_qk)
 
     if session.failed:
         raise SystemExit(f"{session.failed} pairs failed; see {session.errors} and run again")

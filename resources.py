@@ -3,7 +3,7 @@
     python resources.py --flash fa1      runs `standard` and `fa1`
     python resources.py --flash fa2      runs `standard` and `fa2`
     python resources.py --flash fa2 --tiles
-                                         Step 4: every tile choice (environment venv_fa2_tiles)
+                                         every tile and shared-memory mode (venv_fa2_tiles)
 
 One row per GPU kernel that one attention call launches. Results go to
 results/<flash>_resources.csv (with --tiles: results/fa2_tiles_resources.csv) unless --out is
@@ -43,7 +43,7 @@ NCU_METRICS = {
     "sm__cycles_active.avg.pct_of_peak_sustained_elapsed": "sm_active_pct",
 }
 
-KEYS = ["backend", "tile_m", "tile_n", "warps", "batch", "seqlen", "heads", "kv_heads", "dim", "causal"]
+KEYS = ["backend", "tile_m", "tile_n", "warps", "q_in_regs", "share_qk", "batch", "seqlen", "heads", "kv_heads", "dim", "causal"]
 FIELDS = ["timestamp", "gpu"] + KEYS + [
     "status", "kernels", "launch", "kernel_name",
     "grid_blocks", "threads_per_block", "warps_per_block", "regs_per_thread",
@@ -194,17 +194,20 @@ def new_session(results):
     }
 
 
-def run_config(session, backend, batch, seqlen, heads, dim, causal, tile="default"):
+def run_config(session, backend, batch, seqlen, heads, dim, causal, tile="default",
+               q_in_regs=False, share_qk=False):
     """Collect one backend and shape, and append its rows to the results file."""
     shape = {"batch": batch, "seqlen": seqlen, "heads": heads, "dim": dim, "causal": causal}
-    key = dict(shape, backend=backend, kv_heads=heads, **measure.tile_columns(tile))
+    columns = measure.tile_columns(tile, q_in_regs, share_qk)
+    key = dict(shape, backend=backend, kv_heads=heads, **columns)
+    config = "default" if tile == "default" else f"{tile} q_in_regs={q_in_regs} share_qk={share_qk}"
     if tuple(str(key[k]) for k in KEYS) in session["done"]:
-        print(f"skip (finished): {backend} {tile} {shape}", flush=True)
+        print(f"skip (finished): {backend} {config} {shape}", flush=True)
         return
     base = dict(key, timestamp=datetime.datetime.now().isoformat(timespec="seconds"),
                 gpu=torch.cuda.get_device_name(), status="ok")
 
-    measure.set_tile(backend, tile)  # the ncu process inherits this
+    measure.set_tile(backend, tile, q_in_regs, share_qk)  # the ncu process inherits this
     kernel = None
     try:
         kernel = measure.make_kernel(backend, **shape)
@@ -217,7 +220,7 @@ def run_config(session, backend, batch, seqlen, heads, dim, causal, tile="defaul
             rows = [dict(base, status="OOM", kernels=1, launch=0)]
         else:
             session["failed"] += 1
-            print(f"ERROR: {backend} {tile} {shape}: {e}", flush=True)
+            print(f"ERROR: {backend} {config} {shape}: {e}", flush=True)
             return
     finally:
         del kernel
@@ -225,7 +228,8 @@ def run_config(session, backend, batch, seqlen, heads, dim, causal, tile="defaul
         torch.cuda.empty_cache()  # ncu runs in another process and needs the memory
 
     if rows[0]["status"] == "ok":
-        name = f"{backend}{'' if tile == 'default' else '_t' + tile.replace(',', 'x')}_b{batch}_n{seqlen}_h{heads}_d{dim}_causal{int(causal)}"
+        suffix = "" if tile == "default" else f"_t{tile.replace(',', 'x')}_q{int(q_in_regs)}s{int(share_qk)}"
+        name = f"{backend}{suffix}_b{batch}_n{seqlen}_h{heads}_d{dim}_causal{int(causal)}"
         try:
             if session["ncu_problem"]:
                 raise RuntimeError(session["ncu_problem"])
@@ -239,11 +243,11 @@ def run_config(session, backend, batch, seqlen, heads, dim, causal, tile="defaul
                 session["ncu_problem"] = str(e)  # will not change, so do not try again
             for row in rows:
                 row["status"] = "no_ncu"
-            print(f"no ncu metrics for {backend} {tile} {shape}: {e}", flush=True)
+            print(f"no ncu metrics for {backend} {config} {shape}: {e}", flush=True)
 
     with open(session["results"], "a", newline="") as f:
         csv.DictWriter(f, fieldnames=FIELDS).writerows(rows)
-    print(f"{backend} {tile} {shape}: {rows[0]['status']}, {len(rows)} kernel(s)", flush=True)
+    print(f"{backend} {config} {shape}: {rows[0]['status']}, {len(rows)} kernel(s)", flush=True)
 
 
 def main():
@@ -251,23 +255,27 @@ def main():
     p.add_argument("--flash", required=True, choices=["fa1", "fa2"],
                    help="FlashAttention version to compare with `standard`")
     p.add_argument("--tiles", action="store_true",
-                   help="every tile size and warps choice (patched FA-2 build)")
+                   help="every tile and shared-memory mode (patched FA-2 build)")
     p.add_argument("--out", help="results CSV file, default: see the top of this file")
     args = p.parse_args()
     measure.flash_attn_version(args.flash)  # stop now if the wrong environment is active
 
-    variants = [("standard", "default"), (args.flash, "default")]  # (backend, tile)
+    # (backend, tile, q_in_regs, share_qk)
+    variants = [("standard", "default", False, False), (args.flash, "default", False, False)]
     name = args.flash + "_resources.csv"
     if args.tiles:  # `standard` is already covered without --tiles
-        # "M,N,warps"; keep the same list as in measure.py
+        # "M,N,warps"; keep the same lists as in measure.py (Experiments 5 and 6)
         tiles = ("64,64,4", "64,128,4", "64,256,4", "128,64,4", "128,128,4", "256,64,4",
                  "128,64,2", "128,128,2", "128,64,8", "128,128,8")
-        variants = [("fa2", tile) for tile in tiles]
+        smem_tiles = ("64,64,4", "128,64,4", "128,128,4")
+        modes = ((True, False), (True, True))  # Q in smem is already covered by `tiles`
+        variants = [("fa2", tile, False, False) for tile in tiles]
+        variants += [("fa2", tile, *mode) for tile in smem_tiles for mode in modes]
         name = "fa2_tiles_resources.csv"
     session = new_session(args.out or os.path.join("results", name))
 
     # Shapes: sequence length x batch size x head dimension, causal off and on
-    seqlens = (512, 4096, 32768)
+    seqlens = (512, 32768) if args.tiles else (512, 4096, 32768)
     batches = (1, 8)
     dims = (64, 128)
     causal_modes = (True,) if args.tiles else (False, True)  # tiles: causal, as in LLMs
@@ -276,9 +284,10 @@ def main():
         for causal in causal_modes:
             for seqlen in seqlens:
                 for batch in batches:
-                    for backend, tile in variants:
+                    for backend, tile, q_in_regs, share_qk in variants:
                         run_config(session, backend, batch=batch, seqlen=seqlen, heads=heads,
-                                   dim=dim, causal=causal, tile=tile)
+                                   dim=dim, causal=causal, tile=tile, q_in_regs=q_in_regs,
+                                   share_qk=share_qk)
 
     if session["failed"]:
         raise SystemExit(f"{session['failed']} configurations failed; see above and run again")
