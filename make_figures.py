@@ -32,6 +32,7 @@ import argparse
 import collections
 import csv
 import glob
+import math
 import os
 import sys
 import textwrap
@@ -627,7 +628,9 @@ def fig4_pareto(D, args):
                               "configuration": lab,
                               "tile_m": r0["tile_m"], "tile_n": r0["tile_n"], "warps": r0["warps"],
                               "q_in_regs": r0["q_in_regs"], "share_qk": r0["share_qk"], "num_splits": r0["num_splits"],
-                              "time_vs_fastest_pct": x, "energy_vs_fastest_pct": y, "default": d,
+                              "time_vs_fastest_pct": x, "energy_vs_fastest_pct": y,
+                              "power_cap_pct": "" if math.isnan(pareto.mean_cap(work[wkey][lab])) else 100 * pareto.mean_cap(work[wkey][lab]),
+                              "default": d,
                               "fastest": lab == s["fastest"], "chosen": lab == ch, "verdict": s["verdict"],
                               "flags": s["flags"]})
         for i, rk in enumerate(row_keys):
@@ -651,6 +654,12 @@ def fig4_pareto(D, args):
               f"Shaded band: x \u2264 {tol:g}. Chosen = the configuration with the lowest E among those with t \u2264 {1 + args.tolerance:g} \u00d7 t_fastest. "
               f"Configurations slower than a panel's right edge are off the chart. Labels, standard errors and verdicts are in data/fig04_{group}.csv.")
         save(fig, f"fig04_{group}", args, table)
+
+
+def cap_text(r):
+    """'fastest / chosen' share of samples with the software power cap active, or a dash when unavailable."""
+    one = lambda v: "\u2013" if v == "" else f"{v:.0f}%"
+    return f"{one(r['fastest_cap_pct'])} / {one(r['chosen_cap_pct'])}"
 
 
 def signed_pct(v):
@@ -678,7 +687,7 @@ def fig4_table(D, args):
             for label, rs in work[tuple(s[k] for k in pareto.GROUP)].items():
                 stats[label] = (pareto.mean_se([float(r["ms_per_call"]) for r in rs])[0],
                                 pareto.mean_se([pareto.energy(r, args.energy) for r in rs])[0],
-                                pareto.is_default(rs[0]), rs[0])
+                                pareto.is_default(rs[0]), rs[0], pareto.mean_cap(rs))
             t0, e0 = stats[s["fastest"]][:2]
             rel = {lab: (100 * (v[0] / t0 - 1), 100 * (v[1] / e0 - 1)) for lab, v in stats.items()}
             dflt = next((lab for lab, v in stats.items() if v[2]), None)
@@ -688,12 +697,14 @@ def fig4_table(D, args):
             lines.append({**ident, "fastest": s["fastest"], "chosen": s["chosen"], "default": dflt or "",
                           "chosen_time_pct": rel[s["chosen"]][0], "chosen_energy_pct": rel[s["chosen"]][1],
                           "default_time_pct": rel[dflt][0] if dflt else "", "default_energy_pct": rel[dflt][1] if dflt else "",
+                          "fastest_cap_pct": s["fastest_cap_pct"], "chosen_cap_pct": s["chosen_cap_pct"],
                           "verdict": s["verdict"], "flags": s["flags"]})
             for lab, (x, y) in rel.items():
                 r0 = stats[lab][3]
                 configs.append({**ident, "configuration": lab, "tile_m": r0["tile_m"], "tile_n": r0["tile_n"],
                                 "warps": r0["warps"], "q_in_regs": r0["q_in_regs"], "share_qk": r0["share_qk"],
                                 "num_splits": r0["num_splits"], "time_vs_fastest_pct": x, "energy_vs_fastest_pct": y,
+                                "power_cap_pct": "" if math.isnan(stats[lab][4]) else 100 * stats[lab][4],
                                 "default": lab == dflt, "fastest": lab == s["fastest"], "chosen": lab == s["chosen"],
                                 "verdict": s["verdict"], "flags": s["flags"]})
         lines.sort(key=lambda r: (r["d"], r["phase"], r["N"], r["B"], r["H"]))
@@ -710,6 +721,7 @@ def fig4_table(D, args):
                  ("Chosen\nenergy", 0.8, "r", lambda r: signed_pct(r["chosen_energy_pct"])),
                  ("Default\ntime", 0.8, "r", lambda r: signed_pct(r["default_time_pct"]) if r["default"] else "\u2013"),
                  ("Default\nenergy", 0.8, "r", lambda r: signed_pct(r["default_energy_pct"]) if r["default"] else "\u2013"),
+                 ("Power cap\nfastest / chosen", 1.35, "r", lambda r: cap_text(r)),
                  ("Verdict", 1.0, "l", lambda r: r["verdict"]), ("Notes", 1.3, "l", lambda r: r["flags"])]
         gap = 0.18  # space between columns
         pad = 0.15
@@ -723,8 +735,10 @@ def fig4_table(D, args):
                 f"fastest=best = the chosen configuration is the fastest. SE(saving) = (E_chosen / E_fastest) \u00d7 "
                 f"\u221a(r_chosen\u00b2 + r_fastest\u00b2), where r = (standard error of the mean E) / (mean E) over the repeats.\n"
                 f"Notes: drift = (max t_std \u2212 min t_std) / mean t_std over the workload's standard runs, shown above 2.5% (the GPU was not steady); "
-                f"flat = max t / min t \u2212 1 < 2% over all configurations; clock = clock_chosen / clock_fastest \u2212 1, shown beyond \u00b13%. "
-                f"Every configuration is in data/fig04_{group}_configs.csv.")
+                f"flat = max t / min t \u2212 1 < 2% over all configurations; clock = clock_chosen / clock_fastest \u2212 1, shown beyond \u00b13%.\n"
+                f"Power cap = share of the samples in the measurement window in which the software power cap was active "
+                f"(power_cap_fraction, mean of the repeats), for the fastest and the chosen configuration; at 100% the GPU was power-limited "
+                f"for the whole window. Every configuration is in data/fig04_{group}_configs.csv.")
         wrapped = "\n".join(textwrap.fill(p, int(width * 17)) for p in note.split("\n"))
         row_h, head_h, top_h = 0.27, 0.48, 0.5
         foot_h = 0.2 + 0.15 * (wrapped.count("\n") + 1)

@@ -17,3 +17,5 @@ results.csv
 
 # Nsight Compute reports
 *.ncu-rep
+
+*.csv

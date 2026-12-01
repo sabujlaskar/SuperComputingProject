@@ -19,6 +19,10 @@ How to read the verdict column
   within noise  the saving may just be noise: re-measure these candidates, interleaved
   fastest=best  the fastest configuration also has the lowest energy
   single        only one configuration was measured
+Power cap columns (fastest_cap_pct, chosen_cap_pct)
+                the share of the samples in the measurement window in which the GPU's software power cap was
+                active (power_cap_fraction), mean of the repeats. Where it is high, the GPU is power-limited,
+                its clock can drop and energy follows time more closely; it is information, not a flag.
 Flags
   drift N%      `standard` is measured with every configuration on the same workload, so its
                 spread over the pairs is the drift of the GPU between measurements
@@ -77,6 +81,13 @@ def mean_se(values):
     return mean, statistics.stdev(values) / math.sqrt(len(values)) / abs(mean)
 
 
+def mean_cap(rows):
+    """Mean power_cap_fraction (share of the samples in a window with the software power cap active) over the
+    repeats; nan when the results have no such column or it is empty (reasons unavailable)."""
+    values = [float(r["power_cap_fraction"]) for r in rows if r.get("power_cap_fraction") not in (None, "")]
+    return statistics.mean(values) if values else math.nan
+
+
 def flash_of(path):
     """fa1 or fa2, from the results file name (results/fa2_tiles.csv): the versions must never be
     pooled, because they differ in speed and one workload exists in both."""
@@ -107,7 +118,7 @@ def summarize(rows, args):
             t, t_se = mean_se([float(r["ms_per_call"]) for r in rs])
             e, e_se = mean_se([energy(r, args.energy) for r in rs])
             cfgs[label] = dict(t=t, t_se=t_se, e=e, e_se=e_se, n=len(rs), default=is_default(rs[0]),
-                               clock=statistics.mean(float(r["sm_clock_mhz"]) for r in rs))
+                               clock=statistics.mean(float(r["sm_clock_mhz"]) for r in rs), cap=mean_cap(rs))
         if not cfgs:
             continue
         fastest = min(cfgs, key=lambda c: cfgs[c]["t"])
@@ -153,6 +164,8 @@ def summarize(rows, args):
             "saving_vs_fastest_pct": 100 * saving,
             "saving_vs_default_pct": "" if default is None else 100 * (1 - c["e"] / default["e"]),
             "saving_se_pct": "" if math.isnan(se) else 100 * se,
+            "fastest_cap_pct": "" if math.isnan(f["cap"]) else 100 * f["cap"],
+            "chosen_cap_pct": "" if math.isnan(c["cap"]) else 100 * c["cap"],
             "verdict": verdict, "flags": " ".join(flags),
         })
     out.sort(key=lambda r: (r["flash"], r["experiment"], int(r["dim"]), int(r["seqlen"]), int(r["batch"]),
