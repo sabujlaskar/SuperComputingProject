@@ -16,7 +16,7 @@ NAME = "phases"
 def run(session):
     """Experiment 10: prefill, decode and training (forward and backward)."""
     phases = ("prefill", "decode", "training")
-    seqlens = (512, 32768)
+    seqlens = (512, 2048, 8192, 32768)
     batches = (1, 8)
     dims = (64, 128)
     heads = 8

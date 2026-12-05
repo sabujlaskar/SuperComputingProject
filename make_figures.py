@@ -11,14 +11,18 @@ It only reads results/fa1_*.csv and results/fa2_*.csv, so run it anywhere the CS
 not needed).
 
 Figures
-  1  time and energy per call against sequence length N, for each backend, log-log
-     (experiment 1: one panel per batch size; experiment 4: the models side by side in one chart, one chart
-     for time and one for energy per batch size; --batches picks them, default 1 and 8)
-  2  speedup and energy saving over `standard`, as a grid of batch size B against N (exp. 1)
+  1  time, energy and power per call, three blocks, against sequence length N, batch size B, number of heads
+     and head dimension (fig01_seqlen, fig01_batch, fig01_heads, fig01_dim; experiments 1 to 3, standard, FA-1
+     and FA-2). N and B have one column for every value of the other one. Experiment 4 only varies N and B, so
+     its models (--models, up to four, FA-2) get their own two files, fig01_models_seqlen and fig01_models_batch.
+  2  speedup and energy saving over `standard` as bars, one panel per batch size, one group per N (exp. 1)
   3  percent of peak and GFlops/W for each experiment and FlashAttention version
-  4  energy against time for every configuration of a workload, with the 5% band (exp. 5, 6, 7)
+  4  a table per experiment (5, 6, 7): one row per workload and one column for every configuration measured (tile and
+     warps, shared-memory mode, number of splits), with its time and energy relative to the fastest; --fig4 plot
+     draws energy against time with the 5% band instead
   5  causal against non-causal, and fp16 against bf16, as paired bars (exp. 9 and 8)
-  6  prefill, decode and training side by side; decode as percent of peak bandwidth (exp. 10)
+  6  prefill, decode and training as a 4 x 3 grid, one row for each of time, energy, percent of peak and
+     GFlops/W and one column per phase, grouped by batch size; one head dimension (--phases-dim, default 128); decode as percent of peak bandwidth (exp. 10)
 
 Every figure also writes the numbers it draws to figures/data/<name>.csv, so each figure has a
 table version.
@@ -47,7 +51,7 @@ import numpy as np  # noqa: E402
 from matplotlib.colors import LinearSegmentedColormap, LogNorm, Normalize, to_rgb  # noqa: E402
 from matplotlib.legend_handler import HandlerTuple
 from matplotlib.lines import Line2D  # noqa: E402
-from matplotlib.patches import Patch  # noqa: E402
+from matplotlib.patches import Patch, Rectangle  # noqa: E402
 from matplotlib.ticker import FixedLocator, FuncFormatter, LogLocator, MaxNLocator, MultipleLocator, NullFormatter  # noqa: E402
 
 import derive  # noqa: E402
@@ -78,6 +82,14 @@ PAIR_KEY = ["experiment", "batch", "seqlen", "heads", "kv_heads", "dim", "causal
             "num_splits", "precision", "phase"]
 MODELS = ["bert-base", "modernbert-base", "gpt2-small", "gpt2-xl", "llama2-7b", "llama2-13b",
           "llama2-70b", "llama3.1-8b", "llama3.1-70b", "llama3.1-405b"]
+# The models drawn in figure 1, chosen for what experiment 4 varies: non-causal with d = 64 (modernbert-base),
+# an odd head count, 25, with d = 64 (gpt2-xl), grouped-query attention with a 128K context (llama3.1-8b) and
+# the most heads, 128 (llama3.1-405b). llama2-7b is left out: its lines lie under llama3.1-8b. Up to four can
+# be drawn (--models). Line colours are slots 3 to 6 of the categorical palette (slots 1 and 2 are FA-1 and
+# FA-2); the marker shapes tell the models apart without colour.
+DEFAULT_MODELS = ["modernbert-base", "gpt2-xl", "llama3.1-8b", "llama3.1-405b"]
+MODEL_COLORS = ["#00b894", "#f2a600", "#ee7fac", "#008a17"]
+MODEL_MARKERS = ["o", "s", "^", "D"]
 
 
 def set_style():
@@ -145,9 +157,12 @@ class Data:
                 ms = [float(r["ms_per_call"]) for r in rs]
                 j = [float(r["joules_per_call"]) for r in rs]
                 idle = [float(r["idle_power_w"]) * m / 1000 for r, m in zip(rs, ms)]
+                watts = [a / (m / 1000) for a, m in zip(j, ms)]  # average board power during one call
+                watts_dyn = [(a - b) / (m / 1000) for a, b, m in zip(j, idle, ms)]
                 entry[backend] = {
                     "status": "ok", "n": len(rs), "ms": mean(ms), "j": mean(j),
                     "jd": mean([a - b for a, b in zip(j, idle)]),
+                    "w": mean(watts), "wd": mean(watts_dyn),
                     "pct": mean([x["pct_peak"] for x in d]),
                     "pct_clock": mean([x["pct_peak_at_clock"] for x in d]),
                     "gfw": mean([x["gflops_per_watt"] for x in d]),
@@ -257,147 +272,183 @@ def oom_proxy():
 
 
 # ----------------------------------------------------------------------------------------------
-# Figure 1: time and energy per call against N
+# Figure 1: time, energy and power per call against N, B, heads and head dimension
 # ----------------------------------------------------------------------------------------------
-def draw_lines(ax, ser, backend, metric, end_label=False, color=None):
-    color = color or COLORS[backend]
-    xs = sorted(x for x in ser if ser[x]["status"] == "ok")
-    if xs:
-        ys = [ser[x][metric] for x in xs]
-        ax.plot(xs, ys, color=color, lw=1.6, marker="o", ms=4.5, mec=SURFACE, mew=0.8,
-                solid_capstyle="round", clip_on=False)
-        if end_label and backend != "standard":
-            ax.annotate(NAMES[backend], (xs[-1], ys[-1]), xytext=(5, 0), textcoords="offset points",
-                        fontsize=7, color=INK2, va="center", annotation_clip=False)
-    oom = sorted(x for x in ser if ser[x]["status"] == "OOM")
-    if oom:
-        ax.plot(oom, [0.035] * len(oom), ls="", marker="x", ms=5, mew=1.2, color=color,
-                transform=ax.get_xaxis_transform(), clip_on=False)
-    return xs
-
-
-def style_loglog(ax, xticks):
-    ax.set_xscale("log", base=2)
-    ax.set_yscale("log")
-    ax.xaxis.set_major_locator(FixedLocator(xticks))
-    ax.xaxis.set_major_formatter(FuncFormatter(fmt_n))
-    ax.xaxis.set_minor_formatter(NullFormatter())
-    ax.yaxis.set_major_formatter(FuncFormatter(fmt_g))
-    ax.yaxis.set_minor_formatter(NullFormatter())
-    ax.grid(True, which="major")
-    ax.grid(False, which="minor")
-
-
-METRICS = (("ms", "time per call (ms)"), ("j", "energy per call (J)"))
-
-
-def fig1_seqlen_batch(D, args):
-    if not (D.has("fa1", "seqlen_batch") or D.has("fa2", "seqlen_batch")):
-        return print("  skipped: no results for experiment 1")
-    batches = [b for b in (1, 8, 32) if b in D.values("seqlen_batch", "batch")] or D.values("seqlen_batch", "batch")[:3]
-    ns = D.values("seqlen_batch", "seqlen")
-    fig, axes = plt.subplots(2, len(batches), figsize=(3.5 * len(batches) + 0.8, 6.2), sharex=True,
-                             sharey="row", squeeze=False)
-    table = []
-    for j, b in enumerate(batches):
-        for backend in BACKENDS:
-            ser = D.series(backend, "seqlen_batch", batch=b)
-            for i, (key, _) in enumerate(METRICS):
-                draw_lines(axes[i, j], ser, backend, key, end_label=(j == len(batches) - 1))
-            for n, st in sorted(ser.items()):
-                table.append({"batch": b, "seqlen": n, "backend": backend, "status": st["status"],
-                              "ms_per_call": st.get("ms", ""), "joules_per_call": st.get("j", "")})
-        axes[0, j].set_title(f"B = {b}")
-    for i, (_, label) in enumerate(METRICS):
-        axes[i, 0].set_ylabel(label)
-        for j in range(len(batches)):
-            style_loglog(axes[i, j], ns)
-    for j in range(len(batches)):
-        axes[1, j].set_xlabel("sequence length N")
-    backend_legend(fig, extra=[oom_proxy()], ncol=4)
-    title(fig, "Experiment 1: time and energy per call against sequence length",
-          "8 heads, head dimension 64, causal, fp16, prefill, default tile. E = energy per call, measured on the whole board "
-          + ("(idle power included)" if args.energy == "total" else "minus idle power: E = E_board \u2212 P_idle \u00d7 t")
-          + f". 'standard' from the {args.standard_from.upper().replace('FA', 'FA-')} job.")
-    save(fig, "fig01_seqlen_batch", args, table)
+METRICS = (("ms", "time per call (ms)"), ("j", "energy per call (J)"))  # also used by figure 5
 
 
 def sparse_ticks(ns, most=4):
-    """At most `most` of the sequence lengths, evenly spread, always including the first and last."""
+    """At most `most` of the values, evenly spread, always including the first and last."""
     if len(ns) <= most:
         return ns
     idx = sorted({round(i * (len(ns) - 1) / (most - 1)) for i in range(most)})
     return [ns[i] for i in idx]
 
 
-def fig1_models(D, args):
-    """Experiment 4: the ten model panels run together as one chart. Models go left to right with one shared
-    vertical axis, and the backends use the same colours as every other figure. One chart for time per call
-    and one for energy per call, per batch size."""
-    if not (D.has("fa1", "models") or D.has("fa2", "models")):
-        return print("  skipped: no results for experiment 4")
-    present = [m for m in MODELS if any(D.get(bk, "models", experiment=m) for bk in ("fa1", "fa2"))]
-    blend = None
-    for b in args.batches:
-        for key, label in METRICS:
-            name = "time" if key == "ms" else "energy"
-            fig, ax = plt.subplots(figsize=(1.45 * len(present) + 1.6, 5.8))
-            blend = ax.get_xaxis_transform()
-            table, major, major_labels, minor = [], [], [], []
-            for i, m in enumerate(present):
-                ns_all = sorted({int(inf["seqlen"]) for bk in ("fa1", "fa2") for inf, _ in D.get(bk, "models", experiment=m)})
-                lo, hi = np.log2(ns_all[0]), np.log2(ns_all[-1])
-                pos = {n: i + (0.5 if hi == lo else 0.1 + 0.8 * (np.log2(n) - lo) / (hi - lo)) for n in ns_all}
-                for backend in BACKENDS:
-                    ser = D.series(backend, "models", experiment=m, batch=b)
-                    pts = sorted((pos[n], st[key]) for n, st in ser.items() if st["status"] == "ok")
-                    if pts:
-                        ax.plot(*zip(*pts), color=COLORS[backend], lw=1.7, marker="o", ms=4.5, mec=SURFACE, mew=0.8,
-                                solid_capstyle="round", zorder=3, clip_on=False)
-                    oom = [pos[n] for n, st in ser.items() if st["status"] == "OOM"]
-                    if oom:
-                        ax.plot(oom, [0.035] * len(oom), ls="", marker="x", ms=5, mew=1.2, color=COLORS[backend],
-                                transform=blend, clip_on=False)
-                    for n, st in ser.items():
-                        table.append({"model": m, "batch": b, "seqlen": n, "backend": backend, "status": st["status"],
-                                      "ms_per_call": st.get("ms", ""), "joules_per_call": st.get("j", "")})
-                shown = sparse_ticks(ns_all, 4)
-                major += [pos[n] for n in shown]
-                major_labels += [fmt_n(n) for n in shown]
-                minor += [pos[n] for n in ns_all if n not in shown]
-                if i:
-                    ax.axvline(i, color=AXIS, lw=0.8, zorder=1)
-                info = next((inf for bk in ("fa2", "fa1") for inf, _ in D.get(bk, "models", experiment=m)), None)
-                ax.text(i + 0.5, -0.075, m, transform=blend, ha="center", va="top", fontsize=8, fontweight="bold", color=INK)
-                if info:
-                    ax.text(i + 0.5, -0.115, f"H={info['heads']}, H_kv={info['kv_heads']}, d={info['dim']}"
-                            + ("" if info["causal"] == "True" else "\nnon-causal"),
-                            transform=blend, ha="center", va="top", fontsize=6, color=INK2, linespacing=1.25)
-            ax.set_xlim(0, len(present))
-            ax.set_xticks(major, major_labels)
-            ax.set_xticks(minor, minor=True)
-            ax.tick_params(axis="x", labelsize=6.5, length=2.5)
-            ax.tick_params(axis="x", which="minor", length=1.5)
-            ax.set_yscale("log")
-            ax.yaxis.set_major_formatter(FuncFormatter(fmt_g))
-            ax.yaxis.set_minor_formatter(NullFormatter())
-            ax.grid(axis="x", visible=False)
-            ax.set_ylabel(label)
-            ax.text(0, -0.028, "N =", transform=blend, ha="right", va="top", fontsize=6.5, color=INK2)
-            ax.set_xlabel("\n\n\n\nHorizontal axis: sequence length N (tokens), log scale. Each model block has its own range of N, "
-                          "so the same N is not aligned across models.", fontsize=8, color=INK)
-            backend_legend(fig, extra=[oom_proxy()], ncol=4)
-            title(fig, f"Experiment 4: {name} per call for each model's attention layer, batch size {b}",
-                  "One attention layer, fp16, prefill, default tile. Models run left to right and share the vertical axis. A line stops where that "
-                  "backend ran out of memory (x) or the model's maximum length ends; FA-1 has no grouped-query attention, so it is missing for "
-                  "llama2-70b and the llama3.1 models.")
-            save(fig, f"fig01_models_B{b}_{name}", args, table)
+def plot_series(ax, ser, key, color, marker="o"):
+    """One line over the values of the swept parameter; an x at the bottom where it ran out of memory."""
+    xs = sorted(x for x in ser if ser[x]["status"] == "ok" and ser[x][key] == ser[x][key])
+    if xs:
+        ax.plot(xs, [ser[x][key] for x in xs], color=color, lw=1.6, marker=marker, ms=4.5, mec=SURFACE, mew=0.8,
+                solid_capstyle="round", clip_on=False, zorder=3)
+    oom = sorted(x for x in ser if ser[x]["status"] == "OOM")
+    if oom:
+        ax.plot(oom, [0.035] * len(oom), ls="", marker="x", ms=5, mew=1.2, color=color,
+                transform=ax.get_xaxis_transform(), clip_on=False)
+    return [ser[x][key] for x in xs]
+
+
+def style_sweep(ax, xs, shown, log_y, subs=(1, 2, 5)):
+    ax.set_xscale("log", base=2)
+    ax.xaxis.set_major_locator(FixedLocator(shown))
+    ax.xaxis.set_minor_locator(FixedLocator([x for x in xs if x not in shown]))
+    ax.xaxis.set_major_formatter(FuncFormatter(fmt_n))
+    ax.xaxis.set_minor_formatter(NullFormatter())
+    ax.tick_params(axis="x", which="minor", length=1.5)
+    ax.set_xlim(xs[0] / 1.15, xs[-1] * 1.15)
+    if log_y:
+        ax.set_yscale("log")
+        ax.yaxis.set_major_locator(LogLocator(base=10, subs=subs))
+        ax.yaxis.set_major_formatter(FuncFormatter(fmt_g))
+        ax.yaxis.set_minor_formatter(NullFormatter())
+    ax.grid(True, which="major")
+    ax.grid(False, which="minor")
+
+
+def draw_blocks(args, name, heading, xkey, xlabel, colkey, cols, handles, note):
+    """Three blocks: time, energy and power per call. cols = [(value of the other parameter, [line, ...])];
+    with colkey None there is one column and the blocks sit side by side, otherwise the blocks are three rows
+    and every value of the other parameter is a column. A line is a dict with label, color, marker, ser, source."""
+    dyn = args.energy == "dynamic"
+    ekey, pkey = ("jd", "wd") if dyn else ("j", "w")
+    blocks = (("ms", "time per call (ms)", True), (ekey, "energy per call (J)", True), (pkey, "average power (W)", False))
+    xs = sorted({x for _, lines in cols for ln in lines for x in ln["ser"]})
+    single = colkey is None
+    if single:
+        fig, axes = plt.subplots(1, 3, figsize=(12.8, 4.7), squeeze=False)
+        at = lambda r, c: axes[0, r]
+    else:
+        fig, axes = plt.subplots(3, len(cols), figsize=(max(2.2 * len(cols) + 1.3, 12.8), 7.6), sharex=True, sharey="row", squeeze=False)
+        at = lambda r, c: axes[r, c]
+    short = max(len(fmt_n(x)) for x in xs) <= 2  # 1, 2, 4, ... 64: every value fits under a narrow panel
+    shown = sparse_ticks(xs, 8 if single else 6 if short else 4)
+    for r, (key, ylabel, log_y) in enumerate(blocks):
+        tops = [0]
+        for c, (cv, lines) in enumerate(cols):
+            for ln in lines:
+                tops += plot_series(at(r, c), ln["ser"], key, ln["color"], ln["marker"])
+        vals = [v for v in tops if v > 0]
+        subs = (1,) if log_y and vals and max(vals) / min(vals) > 1e3 else (1, 2, 5)  # fewer labels over many decades
+        for c, (cv, lines) in enumerate(cols):
+            ax = at(r, c)
+            style_sweep(ax, xs, shown, log_y, subs)
+            if not log_y and not dyn and args.tdp_w:
+                ax.axhline(args.tdp_w, color=AXIS, lw=0.9, ls=":", zorder=1)
+                tops.append(args.tdp_w)
+            if single:
+                ax.set_title(["Time per call", "Energy per call", "Average power"][r])
+                ax.set_xlabel(xlabel)
+                ax.set_ylabel(ylabel)
+            else:
+                if r == 0:
+                    ax.set_title(f"{colkey} = {fmt_n(cv)}")
+                if r == 2:
+                    ax.set_xlabel(xlabel)
+                if c == 0:
+                    ax.set_ylabel(ylabel)
+        if not log_y:
+            for c in range(len(cols)):
+                at(r, c).set_ylim(0, max(tops) * 1.1)
+            if not dyn and args.tdp_w:
+                at(r, 0).text(xs[0] / 1.1, args.tdp_w, f"{args.tdp_w:g} W (A100 PCIe spec)", fontsize=6.5, color=INK2, va="bottom")
+    fig.legend(handles=handles, loc="outside upper right", ncol=4, fontsize=8)
+    table = [{xkey: x, **({colkey: cv} if colkey else {}), "series": ln["label"], "source": ln["source"],
+              "status": st["status"], "ms_per_call": st.get("ms", ""), "energy_per_call_j": st.get(ekey, ""),
+              "power_w": st.get(pkey, "")}
+             for cv, lines in cols for ln in lines for x, st in sorted(ln["ser"].items())]
+    note = (note + (" One column per value of " + colkey + "." if colkey else "")
+            + " Time and energy are means of the repeats; power = energy per call / time per call, the average "
+            + ("power of the whole board minus idle power (E = E_board − P_idle × t)." if dyn else "power of the whole board, idle power included.")
+            + " x = out of memory. Numbers are in data/" + name + ".csv.")
+    title(fig, heading, note)
+    save(fig, name, args, table)
+
+
+def fig1_sweeps(D, args):
+    """Experiments 1 to 3 (standard, FA-1, FA-2 on one layer shape) and, in their own files, the models of
+    experiment 4, which only varies N and B. A model that has no results is left out; a column of the other
+    parameter in which no line has results is left out."""
+    backend_handles = lambda: [Line2D([], [], color=COLORS[b], lw=2, marker="o", ms=5, mec=SURFACE, mew=0.8, label=NAMES[b])
+                               for b in BACKENDS] + [oom_proxy()]
+    std_from = f" 'standard' from the {args.standard_from.upper().replace('FA', 'FA-')} job."
+
+    def generic(group, xkey, **cond):
+        lines = [dict(label=b, color=COLORS[b], marker="o", ser=D.series(b, group, xkey=xkey, **cond), source=group) for b in BACKENDS]
+        return [ln for ln in lines if ln["ser"]]
+
+    def keep(cols):
+        return [(cv, lines) for cv, lines in cols if lines]
+
+    # experiment 1: both parameters, so one column per value of the other one
+    g = "seqlen_batch"
+    if D.has("fa1", g) or D.has("fa2", g):
+        bs, ns = D.values(g, "batch"), D.values(g, "seqlen")
+        layer = "8 heads, head dimension 64, causal, fp16, prefill, default tile."
+        draw_blocks(args, "fig01_seqlen", "Experiment 1: time, energy and power against sequence length N",
+                    "seqlen", "sequence length N (tokens)", "B", keep([(b, generic(g, "seqlen", batch=b)) for b in bs]),
+                    backend_handles(), layer + std_from)
+        draw_blocks(args, "fig01_batch", "Experiment 1: time, energy and power against batch size B",
+                    "batch", "batch size B", "N", keep([(n, generic(g, "batch", seqlen=n)) for n in ns]),
+                    backend_handles(), layer + std_from)
+    else:
+        print("  skipped N and B files: no results for experiment 1")
+    # experiments 2 and 3: one sweep each, no model applies
+    for group, xkey, xlabel, what in (("heads", "heads", "number of heads H", "the number of heads H"),
+                                      ("dim", "dim", "head dimension d", "the head dimension d")):
+        if not (D.has("fa1", group) or D.has("fa2", group)):
+            print(f"  skipped {xkey} file: no results for {group}")
+            continue
+        info = next(i for fl in ("fa2", "fa1") for i, _ in D.pairs.get((fl, group), []))
+        held = (f"B = {info['batch']}, N = {info['seqlen']}, d = {info['dim']}" if group == "heads"
+                else f"B = {info['batch']}, N = {info['seqlen']}, H = {info['heads']}")
+        draw_blocks(args, f"fig01_{xkey}", f"Experiment {2 if group == 'heads' else 3}: time, energy and power against {what}",
+                    xkey, xlabel, None, [(None, generic(group, xkey))], backend_handles(),
+                    f"Held at {held}, causal, fp16, prefill, default tile." + std_from)
+
+    # experiment 4: the models, FA-2 only, at the batch sizes and lengths they were run at
+    models = [m for m in args.models if D.get("fa2", "models", experiment=m)]
+    for m in args.models:
+        if m not in models:
+            print(f"  note: no FA-2 results for model {m}, left out")
+    if not models:
+        return print("  skipped model files: no FA-2 results for any of the chosen models")
+
+    def model_lines(xkey, **cond):
+        lines = [dict(label=m, color=MODEL_COLORS[i], marker=MODEL_MARKERS[i], source="models",
+                      ser=D.series("fa2", "models", xkey=xkey, experiment=m, **cond)) for i, m in enumerate(models)]
+        return [ln for ln in lines if ln["ser"]]
+
+    infos = {m: D.get("fa2", "models", experiment=m)[0][0] for m in models}
+    shapes = "; ".join(f"{m}: H = {i['heads']}, H_kv = {i['kv_heads']}, d = {i['dim']}" + ("" if i["causal"] == "True" else ", non-causal")
+                       for m, i in infos.items())
+    note = (f"One attention layer of each model, FA-2 only, fp16, prefill, default tile ({shapes}). A line stops where the model's "
+            "maximum length ends or the layer ran out of memory.")
+    handles = [Line2D([], [], color=MODEL_COLORS[i], lw=2, marker=MODEL_MARKERS[i], ms=5, mec=SURFACE, mew=0.8, label=m)
+               for i, m in enumerate(models)] + [oom_proxy()]
+    batches = sorted({int(i["batch"]) for m in models for i, _ in D.get("fa2", "models", experiment=m)})
+    lengths = sorted({int(i["seqlen"]) for m in models for i, _ in D.get("fa2", "models", experiment=m)})
+    draw_blocks(args, "fig01_models_seqlen", "Experiment 4: model layers against sequence length N",
+                "seqlen", "sequence length N (tokens)", "B", keep([(b, model_lines("seqlen", batch=b)) for b in batches]), handles, note)
+    draw_blocks(args, "fig01_models_batch", "Experiment 4: model layers against batch size B",
+                "batch", "batch size B", "N", keep([(n, model_lines("batch", seqlen=n)) for n in lengths]), handles, note)
 
 
 # ----------------------------------------------------------------------------------------------
 # Figure 2: speedup and energy saving over standard, B against N
 # ----------------------------------------------------------------------------------------------
 def fig2_speedup_grid(D, args):
+    """Speedup and energy saving over `standard` as grouped bars: one panel per batch size, one group per
+    sequence length, FA-1 and FA-2 side by side. The dashed line is the baseline, `standard` itself."""
     flashes = [f for f in ("fa1", "fa2") if D.has(f, "seqlen_batch")]
     if not flashes:
         return print("  skipped: no results for experiment 1")
@@ -416,66 +467,44 @@ def fig2_speedup_grid(D, args):
             cells[f][(b, n)] = rec
             table.append(rec)
 
-    fig, axes = plt.subplots(2, len(flashes), figsize=(4.9 * len(flashes) + 1.2, 7.4), squeeze=False)
-    rows = (("speedup", "Speedup over standard (×)", "{:.1f}×"),
-            ("energy_saving_pct", "Energy saving over standard (%)", "{:.0f}%"))
-    for r, (key, label, fmt) in enumerate(rows):
+    fig, axes = plt.subplots(2, len(bs), figsize=(max(2.2 * len(bs) + 1.3, 12.8), 6.4), sharex=True, sharey="row", squeeze=False)
+    rows = (("speedup", "speedup over standard (×)", 1.0), ("energy_saving_pct", "energy saving over standard (%)", 0.0))
+    width, gap = 0.36, 0.04
+    for r, (key, label, base) in enumerate(rows):
         vals = [c[key] for f in flashes for c in cells[f].values() if key in c]
-        if not vals:
-            continue
-        if key == "speedup":
-            norm = LogNorm(vmin=max(min(vals), 0.5), vmax=max(max(vals), 1.5), clip=True)
-        else:
-            norm = Normalize(vmin=0, vmax=100, clip=True)
-        for c, f in enumerate(flashes):
+        for c, b in enumerate(bs):
             ax = axes[r, c]
-            ax.grid(False)
-            ax.spines[:].set_visible(False)
-            Z = np.full((len(bs), len(ns)), np.nan)
-            for i, b in enumerate(bs):
-                for j, n in enumerate(ns):
+            ax.grid(axis="x", visible=False)
+            ax.axhline(base, color=INK2, lw=0.9, ls="--", zorder=4)
+            for j, n in enumerate(ns):
+                for k, f in enumerate(flashes):
                     rec = cells[f].get((b, n))
                     if rec and key in rec:
-                        Z[i, j] = rec[key]
-            pm = ax.pcolormesh(np.arange(len(ns) + 1), np.arange(len(bs) + 1), np.ma.masked_invalid(Z),
-                               cmap=BLUES, norm=norm, edgecolors=SURFACE, linewidth=1.6)
-            for i, b in enumerate(bs):
-                for j, n in enumerate(ns):
-                    rec = cells[f].get((b, n))
-                    if rec is None:
-                        continue
-                    if key in rec:
-                        t = text_on(BLUES(norm(rec[key])))
-                        ax.text(j + 0.5, i + 0.5, fmt.format(rec[key]), ha="center", va="center", fontsize=6.8, color=t)
-                    else:
-                        why = "OOM" if rec["standard"] == "OOM" else ("n/a" if "unsupported" in (rec["standard"], rec["flash_status"]) else "–")
-                        ax.add_patch(plt.Rectangle((j, i), 1, 1, facecolor=GRID, edgecolor=SURFACE, lw=1.6))
-                        ax.text(j + 0.5, i + 0.5, why, ha="center", va="center", fontsize=6.5, color=INK2)
-            ax.set_xticks(np.arange(len(ns)) + 0.5, [fmt_n(n) for n in ns])
-            ax.set_yticks(np.arange(len(bs)) + 0.5, [str(b) for b in bs])
-            ax.tick_params(length=0)
-            ax.set_xlim(0, len(ns))
-            ax.set_ylim(0, len(bs))
+                        ax.bar(j + (k - (len(flashes) - 1) / 2) * (width + gap), rec[key], width=width, color=COLORS[f],
+                               edgecolor=SURFACE, linewidth=0.6, zorder=3)
+                if any((cells[f].get((b, n)) or {}).get("standard") == "OOM" for f in flashes):  # no baseline to compare with
+                    ax.plot([j], [0.035], ls="", marker="x", ms=5, mew=1.2, color=COLORS["standard"],
+                            transform=ax.get_xaxis_transform(), clip_on=False)
+            ax.set_xticks(range(len(ns)), [fmt_n(n) for n in ns])
+            ax.tick_params(axis="x", length=0, labelsize=6.5)
+            ax.set_xlim(-0.6, len(ns) - 0.4)
             if r == 0:
-                ax.set_title(NAMES[f])
-            if c == 0:
-                ax.set_ylabel("batch size B")
+                ax.set_title(f"B = {b}")
             if r == 1:
                 ax.set_xlabel("sequence length N")
-        cb = fig.colorbar(pm, ax=axes[r, :], shrink=0.85, pad=0.02, aspect=22)
-        cb.set_label(label, color=INK2)
-        cb.outline.set_visible(False)
-        cb.ax.tick_params(length=0, labelsize=7)
-        if key == "speedup":
-            lo, hi = norm.vmin, norm.vmax
-            ticks = [t for t in (0.5, 1, 1.5, 2, 3, 4, 5, 6, 8, 10, 15, 20, 30) if lo <= t <= hi]
-            cb.set_ticks(ticks, labels=[f"{t:g}×" for t in ticks])
-            cb.ax.minorticks_off()
-    title(fig, "Experiment 1: how much FlashAttention gains over standard attention",
-          "Each cell compares the two backends measured in the same job. Speedup = t_standard / t_FA. "
-          "Energy saving = 100 \u00d7 (1 \u2212 E_FA / E_standard). Gray: standard ran out of memory.\n"
+            if c == 0:
+                ax.set_ylabel(label)
+        if vals:
+            axes[r, 0].set_ylim((0, max(vals + [1.5]) * 1.1) if key == "speedup" else (min(vals + [0]) - 5, 100))
+    fig.legend(handles=[Patch(facecolor=COLORS[f], label=NAMES[f]) for f in flashes]
+               + [Line2D([], [], color=INK2, ls="--", lw=0.9, label="standard (baseline: 1×, 0%)"),
+                  Line2D([], [], color=COLORS["standard"], marker="x", ls="", ms=5, mew=1.2, label="standard out of memory")],
+               loc="outside upper right", ncol=4, fontsize=8)
+    title(fig, "Experiment 1: FlashAttention against the `standard` baseline",
+          "Each bar compares a version with the `standard` run in the same job. Speedup = t_standard / t_FA. "
+          "Energy saving = 100 × (1 − E_FA / E_standard). x: standard ran out of memory, so there is no baseline.\n"
           "8 heads, head dimension 64, causal, fp16, prefill. 'standard' is naive PyTorch attention: "
-          "S = Q K\u1d40 / \u221ad, P = softmax(S), O = P V.")
+          "S = Q Kᵀ / √d, P = softmax(S), O = P V. Numbers are in data/fig02_speedup_grid.csv.")
     save(fig, "fig02_speedup_grid", args, table,
          ["flash", "batch", "seqlen", "standard", "flash_status", "speedup", "energy_saving_pct"])
 
@@ -666,25 +695,55 @@ def signed_pct(v):
     return "0.0%" if abs(v) < 0.05 else f"{v:+.1f}%".replace("-", "\u2212")
 
 
+def config_order(r):
+    """Sort key for the configurations of experiments 5 to 7: the library default first, then by warps, tile and mode
+    (experiment 5, 6) or by number of splits (experiment 7)."""
+    if r["tile_m"] == "default":
+        return (0, 0, 0, 0, 0, -1 if r["num_splits"] == "default" else int(r["num_splits"]))
+    return (1, int(r["warps"]), int(r["tile_m"]), int(r["tile_n"]),
+            int(r["q_in_regs"] == "True") + int(r["share_qk"] == "True"), 0)
+
+
+def config_header(r):
+    """Column header of one configuration, in up to three short lines."""
+    if r["tile_m"] == "default":
+        return f"splits\n{r['num_splits']}"
+    head = f"{r['tile_m']}\u00d7{r['tile_n']}\n{r['warps']} warps"
+    if r["q_in_regs"] == "True":
+        head += "\nq_in_regs" + ("\n+ share_qk" if r["share_qk"] == "True" else "")
+    return head
+
+
 def fig4_table(D, args):
-    """One table per experiment (5, 6, 7), one row per workload: the fastest configuration, the chosen one
-    (lowest energy within the time band) and the library default, with their time and energy relative to
-    the fastest. Every configuration goes to data/fig04_<group>_configs.csv."""
+    """One table per experiment (5, 6, 7), one row per workload. Every configuration the experiment measures has its
+    own column (time on top, energy below, both relative to the workload's fastest); the chosen one (lowest energy
+    within the time band) is shaded and bold and the library default is outlined. A configuration that failed shows
+    OOM or unsupported. Every configuration is also in data/fig04_<group>_configs.csv (one row each) and as
+    time[...] and energy[...] columns of data/fig04_<group>.csv."""
     pargs = SimpleNamespace(tolerance=args.tolerance, energy=args.energy)
     tol = 100 * args.tolerance
     for group in ("tiles", "smem_modes", "split_kv"):
-        rows = [r for r in D.rows if r["group"] == group and r["status"] == "ok"]
+        every = [r for r in D.rows if r["group"] == group and r["backend"] != "standard"]
+        rows = [r for r in every if r["status"] == "ok"]
         if not rows:
             print(f"  skipped {group}: no results")
             continue
         work = collections.defaultdict(lambda: collections.defaultdict(list))
         for r in rows:
-            if r["backend"] != "standard":
-                work[tuple(r[k] for k in pareto.GROUP)][pareto.config_label(r)].append(r)
+            work[tuple(r[k] for k in pareto.GROUP)][pareto.config_label(r)].append(r)
+        # every configuration that was run, in a fixed order, and the ones that failed per workload
+        meta, failed = {}, collections.defaultdict(dict)
+        for r in every:
+            lab = pareto.config_label(r)
+            meta.setdefault(lab, r)
+            if r["status"] != "ok":
+                failed[tuple(r[k] for k in pareto.GROUP)].setdefault(lab, "OOM" if r["status"] == "OOM" else "unsupported")
+        labels = sorted(meta, key=lambda lab: config_order(meta[lab]))
         lines, configs = [], []
-        for s in pareto.summarize(rows, pargs):
+        for s in pareto.summarize([r for r in D.rows if r["group"] == group and r["status"] == "ok"], pargs):
+            wkey = tuple(s[k] for k in pareto.GROUP)
             stats = {}
-            for label, rs in work[tuple(s[k] for k in pareto.GROUP)].items():
+            for label, rs in work[wkey].items():
                 stats[label] = (pareto.mean_se([float(r["ms_per_call"]) for r in rs])[0],
                                 pareto.mean_se([pareto.energy(r, args.energy) for r in rs])[0],
                                 pareto.is_default(rs[0]), rs[0], pareto.mean_cap(rs))
@@ -694,11 +753,14 @@ def fig4_table(D, args):
             ident = {"experiment": group, "flash": s["flash"], "precision": s["precision"], "phase": s["phase"],
                      "d": int(s["dim"]), "N": int(s["seqlen"]), "B": int(s["batch"]), "H": int(s["heads"]),
                      "causal": s["causal"]}
-            lines.append({**ident, "fastest": s["fastest"], "chosen": s["chosen"], "default": dflt or "",
-                          "chosen_time_pct": rel[s["chosen"]][0], "chosen_energy_pct": rel[s["chosen"]][1],
-                          "default_time_pct": rel[dflt][0] if dflt else "", "default_energy_pct": rel[dflt][1] if dflt else "",
-                          "fastest_cap_pct": s["fastest_cap_pct"], "chosen_cap_pct": s["chosen_cap_pct"],
-                          "verdict": s["verdict"], "flags": s["flags"]})
+            line = {**ident, "fastest": s["fastest"], "chosen": s["chosen"], "default": dflt or "",
+                    "chosen_time_pct": rel[s["chosen"]][0], "chosen_energy_pct": rel[s["chosen"]][1],
+                    "default_time_pct": rel[dflt][0] if dflt else "", "default_energy_pct": rel[dflt][1] if dflt else "",
+                    "fastest_cap_pct": s["fastest_cap_pct"], "chosen_cap_pct": s["chosen_cap_pct"],
+                    "verdict": s["verdict"], "flags": s["flags"]}
+            for lab in labels:  # one value per configuration: percent, the failure, or empty if it was not run
+                line[f"time[{lab}]"], line[f"energy[{lab}]"] = rel.get(lab, (failed[wkey].get(lab, ""),) * 2)
+            lines.append(line)
             for lab, (x, y) in rel.items():
                 r0 = stats[lab][3]
                 configs.append({**ident, "configuration": lab, "tile_m": r0["tile_m"], "tile_n": r0["tile_n"],
@@ -709,28 +771,39 @@ def fig4_table(D, args):
                                 "verdict": s["verdict"], "flags": s["flags"]})
         lines.sort(key=lambda r: (r["d"], r["phase"], r["N"], r["B"], r["H"]))
 
-        # columns: header, width in inches, alignment, text of a row
-        cols = [("d", 0.45, "l", lambda r: str(r["d"]))]
+        def cell(r, lab):
+            t, e = r[f"time[{lab}]"], r[f"energy[{lab}]"]
+            if isinstance(t, float):
+                return f"{signed_pct(t)}\n{signed_pct(e)}"
+            return t or "\u2013"  # OOM, unsupported, or a dash for a configuration that was not run for this workload
+
+        # columns: header, width in inches, alignment, text of a row, configuration (None for the others)
+        txt = lambda lab_len: max(0.9, 0.062 * lab_len + 0.1)
+        cols = [("d", 0.45, "l", lambda r: str(r["d"]), None)]
         if group == "split_kv":
-            cols += [("phase", 0.65, "l", lambda r: r["phase"]), ("N", 0.6, "r", lambda r: fmt_n(r["N"])),
-                     ("H", 0.4, "r", lambda r: str(r["H"]))]
+            cols += [("phase", 0.65, "l", lambda r: r["phase"], None), ("N", 0.6, "r", lambda r: fmt_n(r["N"]), None),
+                     ("H", 0.4, "r", lambda r: str(r["H"]), None)]
         else:
-            cols += [("N", 0.6, "r", lambda r: fmt_n(r["N"])), ("B", 0.4, "r", lambda r: str(r["B"]))]
-        cols += [("Fastest", 2.0, "l", lambda r: r["fastest"]), ("Chosen", 2.0, "l", lambda r: r["chosen"]),
-                 ("Chosen\ntime", 0.8, "r", lambda r: signed_pct(r["chosen_time_pct"])),
-                 ("Chosen\nenergy", 0.8, "r", lambda r: signed_pct(r["chosen_energy_pct"])),
-                 ("Default\ntime", 0.8, "r", lambda r: signed_pct(r["default_time_pct"]) if r["default"] else "\u2013"),
-                 ("Default\nenergy", 0.8, "r", lambda r: signed_pct(r["default_energy_pct"]) if r["default"] else "\u2013"),
-                 ("Power cap\nfastest / chosen", 1.35, "r", lambda r: cap_text(r)),
-                 ("Verdict", 1.0, "l", lambda r: r["verdict"]), ("Notes", 1.3, "l", lambda r: r["flags"])]
-        gap = 0.18  # space between columns
+            cols += [("N", 0.6, "r", lambda r: fmt_n(r["N"]), None), ("B", 0.4, "r", lambda r: str(r["B"]), None)]
+        cols += [(config_header(meta[lab]), 0.66, "r", lambda r, lab=lab: cell(r, lab), lab) for lab in labels]
+        cols += [("Fastest", txt(max(len(r["fastest"]) for r in lines)), "l", lambda r: r["fastest"], None),
+                 ("Chosen", txt(max(len(r["chosen"]) for r in lines)), "l", lambda r: r["chosen"], None),
+                 ("Power cap\nfastest / chosen", 1.35, "r", lambda r: cap_text(r), None),
+                 ("Verdict", 1.0, "l", lambda r: r["verdict"], None), ("Notes", 1.3, "l", lambda r: r["flags"], None)]
+        gap, tight = 0.18, 0.07  # space between columns; between two configuration columns
         pad = 0.15
-        width = pad * 2 + sum(c[1] for c in cols) + gap * (len(cols) - 1)
+        gaps = [tight if c[4] and n[4] else gap for c, n in zip(cols, cols[1:])]
+        width = pad * 2 + sum(c[1] for c in cols) + sum(gaps)
         nice = {"tiles": "Experiment 5: tile size and warps", "smem_modes": "Experiment 6: shared-memory modes",
                 "split_kv": "Experiment 7: split-KV"}[group]
-        note = (f"One row per workload, FA-2. Time change = 100 \u00d7 (t / t_fastest \u2212 1) and energy change = 100 \u00d7 (E / E_fastest \u2212 1), "
-                f"means of the repeats; negative energy = less energy than the fastest. Chosen = the configuration with the lowest E among "
-                f"those with t \u2264 {1 + args.tolerance:g} \u00d7 t_fastest. Default = the library default setting.\n"
+        what = {"tiles": "tile (M \u00d7 N) and number of warps", "smem_modes": "tile, warps and shared-memory mode",
+                "split_kv": "number of splits of the keys and values, default = FA-2 chooses"}[group]
+        note = (f"One row per workload, FA-2. One column per configuration measured ({what}); in each cell the top number is the time change "
+                f"= 100 \u00d7 (t / t_fastest \u2212 1) and the bottom number the energy change = 100 \u00d7 (E / E_fastest \u2212 1), "
+                f"means of the repeats, so the fastest is 0.0% / 0.0% and a negative energy means less energy than the fastest. "
+                f"Chosen (shaded, bold) = the configuration with the lowest E among those with t \u2264 {1 + args.tolerance:g} \u00d7 t_fastest. "
+                f"Outlined = the library default setting. OOM = ran out of memory, unsupported = the build or GPU does not support it, "
+                f"\u2013 = not run for this workload.\n"
                 f"Verdict: with saving = 1 \u2212 E_chosen / E_fastest, robust = saving > 2 \u00d7 SE(saving), within noise = saving \u2264 2 \u00d7 SE(saving), "
                 f"fastest=best = the chosen configuration is the fastest. SE(saving) = (E_chosen / E_fastest) \u00d7 "
                 f"\u221a(r_chosen\u00b2 + r_fastest\u00b2), where r = (standard error of the mean E) / (mean E) over the repeats.\n"
@@ -738,9 +811,12 @@ def fig4_table(D, args):
                 f"flat = max t / min t \u2212 1 < 2% over all configurations; clock = clock_chosen / clock_fastest \u2212 1, shown beyond \u00b13%.\n"
                 f"Power cap = share of the samples in the measurement window in which the software power cap was active "
                 f"(power_cap_fraction, mean of the repeats), for the fastest and the chosen configuration; at 100% the GPU was power-limited "
-                f"for the whole window. Every configuration is in data/fig04_{group}_configs.csv.")
+                f"for the whole window. Every configuration is in data/fig04_{group}_configs.csv, and the cells above are the time[...] and "
+                f"energy[...] columns of data/fig04_{group}.csv.")
         wrapped = "\n".join(textwrap.fill(p, int(width * 17)) for p in note.split("\n"))
-        row_h, head_h, top_h = 0.27, 0.48, 0.5
+        sup_h = 0.28  # the line over the configuration columns
+        head_lines = max(c[0].count("\n") + 1 for c in cols)
+        row_h, head_h, top_h = 0.4, 0.2 + 0.14 * head_lines + sup_h, 0.5
         foot_h = 0.2 + 0.15 * (wrapped.count("\n") + 1)
         height = top_h + head_h + row_h * len(lines) + foot_h
         fig = plt.figure(figsize=(width, height), layout="none")
@@ -750,15 +826,19 @@ def fig4_table(D, args):
         ax.axis("off")
         x = pad
         xs = []
-        for _, w, al, _ in cols:
+        for (_, w, _, _, _), g in zip(cols, gaps + [0]):
             xs.append((x, x + w))
-            x += w + gap
-        ax.text(0.0, height - 0.12, f"{nice}: configuration choice per workload", fontsize=11, fontweight="bold",
+            x += w + g
+        ax.text(0.0, height - 0.12, f"{nice}: every configuration for each workload", fontsize=11, fontweight="bold",
                 color=INK, va="top", ha="left")
         y = height - top_h
-        for (h, w, al, _), (x0, x1) in zip(cols, xs):
+        cfg_x = [xs[i] for i, c in enumerate(cols) if c[4]]
+        ax.text((cfg_x[0][0] + cfg_x[-1][1]) / 2, y - 0.1, "time (top) and energy (bottom) relative to the fastest", fontsize=7.5,
+                color=INK2, va="center", ha="center")
+        ax.plot([cfg_x[0][0], cfg_x[-1][1]], [y - sup_h + 0.03] * 2, color=AXIS, lw=0.8)
+        for (h, w, al, _, _), (x0, x1) in zip(cols, xs):
             ax.text(x1 if al == "r" else x0, y - head_h + 0.06, h, fontsize=7.5, fontweight="bold", color=INK, va="bottom",
-                    ha="right" if al == "r" else "left", linespacing=1.2)
+                    ha="right" if al == "r" else "left", multialignment="right" if al == "r" else "left", linespacing=1.2)
         y -= head_h
         ax.plot([pad, width - pad], [y, y], color=INK2, lw=0.9)
         prev = None
@@ -767,12 +847,19 @@ def fig4_table(D, args):
             if prev is not None and block != prev:
                 ax.plot([pad, width - pad], [y, y], color=AXIS, lw=0.9)
             prev = block
-            for (h, w, al, get), (x0, x1) in zip(cols, xs):
+            for (h, w, al, get, lab), (x0, x1) in zip(cols, xs):
                 text = get(r)
-                bold = h == "Verdict" and r["verdict"] == "robust"
-                dim = h in ("Verdict", "Notes") and not bold
-                ax.text(x1 if al == "r" else x0, y - row_h / 2, text, fontsize=7.5, va="center",
-                        ha="right" if al == "r" else "left", color=INK2 if dim else INK, fontweight="bold" if bold else "normal")
+                bold = (h == "Verdict" and r["verdict"] == "robust") or (lab is not None and lab == r["chosen"])
+                dim = (h in ("Verdict", "Notes") and not bold) or (lab is not None and not text[0] in "+\u2212-0")
+                if lab is not None:  # shade the chosen cell, outline the default one
+                    box = dict(xy=(x0 - tight / 2, y - row_h + 0.02), width=w + tight, height=row_h - 0.04)
+                    if lab == r["chosen"]:
+                        ax.add_patch(Rectangle(**box, facecolor=BLUE_RAMP[0], edgecolor="none", zorder=0))
+                    if lab == r["default"]:
+                        ax.add_patch(Rectangle(**box, facecolor="none", edgecolor=INK2, linewidth=0.8, zorder=1))
+                ax.text(x1 if al == "r" else x0, y - row_h / 2, text, fontsize=7.2 if lab else 7.5, va="center",
+                        ha="right" if al == "r" else "left", multialignment="right" if al == "r" else "left", linespacing=1.25,
+                        color=INK2 if dim else INK, fontweight="bold" if bold else "normal", zorder=3)
             y -= row_h
             ax.plot([pad, width - pad], [y, y], color=GRID, lw=0.5)
         ax.text(0.0, foot_h - 0.1, wrapped, fontsize=7, color=INK2, va="top", ha="left", linespacing=1.35)
@@ -793,20 +880,24 @@ def fig4(D, args):
 # ----------------------------------------------------------------------------------------------
 # Figure 5: paired bars, causal off/on and fp16/bf16
 # ----------------------------------------------------------------------------------------------
-def paired_bars(D, args, group, field, a, b, a_label, b_label, name, heading, note):
+def paired_bars(D, args, group, field, a, b, a_label, b_label, name, heading, note, power=False):
     if not (D.has("fa1", group) or D.has("fa2", group)):
         return print(f"  skipped: no results for {group}")
     ns = D.values(group, "seqlen")
     shapes = sorted({(int(i["batch"]), int(i["dim"])) for fl in ("fa1", "fa2") for i, _ in D.pairs.get((fl, group), [])},
                     key=lambda s: (s[0], s[1]))
-    fig, axes = plt.subplots(2, len(ns), figsize=(5.6 * len(ns) + 0.6, 6.4), squeeze=False)
+    rows = METRICS + (("w", "average power (W)"),) if power else METRICS  # power = energy per call / time per call
+    fig, axes = plt.subplots(len(rows), len(ns), figsize=(5.6 * len(ns) + 0.6, 3.2 * len(rows)), squeeze=False)
     width, gap = 0.11, 0.045
     table = []
     for c, n in enumerate(ns):
-        for r, (key, ylabel) in enumerate(METRICS):
+        for r, (key, ylabel) in enumerate(rows):
             ax = axes[r, c]
             ax.grid(axis="x", visible=False)
             top = 0
+            if key == "w" and args.tdp_w:
+                ax.axhline(args.tdp_w, color=AXIS, lw=0.9, ls=":", zorder=1)
+                top = args.tdp_w
             for si, (batch, dim) in enumerate(shapes):
                 for bi, backend in enumerate(BACKENDS):
                     base = si + (bi - 1) * (2 * width + gap)
@@ -822,7 +913,8 @@ def paired_bars(D, args, group, field, a, b, a_label, b_label, name, heading, no
                                    edgecolor=SURFACE, linewidth=0.7, zorder=3)
                             top = max(top, st[key])
                             table.append({"seqlen": n, "batch": batch, "dim": dim, "backend": backend, field: v,
-                                          "ms_per_call": st["ms"], "joules_per_call": st["j"]})
+                                          "ms_per_call": st["ms"], "joules_per_call": st["j"],
+                                          **({"power_w": st["w"]} if power else {})})
                     ok = [s for s in vals if s and s["status"] == "ok"]
                     if len(ok) == 2:
                         ax.text(base, max(ok[0][key], ok[1][key]), f"{ok[1][key] / ok[0][key]:.2f}×",
@@ -840,8 +932,9 @@ def paired_bars(D, args, group, field, a, b, a_label, b_label, name, heading, no
     fig.legend(handles=handles, labels=[NAMES[b_] for b_ in BACKENDS], ncol=3, fontsize=8, loc="outside upper right",
                handler_map={tuple: HandlerTuple(ndivide=None, pad=0)}, handlelength=2.6,
                title=f"light = {a_label},  dark = {b_label}", title_fontsize=8, alignment="right")
-    title(fig, heading, f"Within each pair, the left bar (light) is {a_label} and the right bar (dark) is {b_label}. " + note)
-    save(fig, name, args, table, ["seqlen", "batch", "dim", "backend", field, "ms_per_call", "joules_per_call"])
+    title(fig, heading, f"Within each pair, the left bar (light) is {a_label} and the right bar (dark) is {b_label}. " + note
+          + (" Power = energy per call / time per call, the average power of the whole board, idle power included." if power else ""))
+    save(fig, name, args, table, ["seqlen", "batch", "dim", "backend", field, "ms_per_call", "joules_per_call"] + (["power_w"] if power else []))
 
 
 def fig5_paired(D, args):
@@ -849,67 +942,98 @@ def fig5_paired(D, args):
                 "Experiment 9: causal against non-causal attention",
                 "Number above a pair = causal \u00f7 non-causal, for the quantity on that row's vertical axis. 8 heads, fp16, prefill. Causal has c = 1/2 "
                 "in F = 4 \u00b7 B \u00b7 H \u00b7 N\u00b2 \u00b7 d \u00b7 c, so skipping every fully masked block would give 0.50\u00d7; "
-                "'standard' computes the full N \u00d7 N scores either way.")
+                "'standard' computes the full N \u00d7 N scores either way.", power=True)
     paired_bars(D, args, "precision", "precision", "fp16", "bf16", "fp16", "bf16", "fig05_precision",
                 "Experiment 8: fp16 against bf16",
                 "Number above a pair = bf16 \u00f7 fp16, for the quantity on that row's vertical axis. 8 heads, causal, prefill. "
-                "Both formats have the same Tensor Core peak on the A100 (312 TFLOPS), so a ratio of 1.00\u00d7 means no difference.")
+                "Both formats have the same Tensor Core peak on the A100 (312 TFLOPS), so a ratio of 1.00\u00d7 means no difference.", power=True)
 
 
 # ----------------------------------------------------------------------------------------------
 # Figure 6: prefill, decode and training
 # ----------------------------------------------------------------------------------------------
 def fig6_phases(D, args):
+    """Experiment 10 as a 4 x 3 grid: one row per quantity (time, energy, throughput as a percent of peak,
+    GFlops/W), one column per phase (prefill, decode, training). Bars are grouped by batch size; inside a group
+    each backend has one bar per sequence length (light = the shorter one, dark = the longer one)."""
+    dim = args.phases_dim
     if not (D.has("fa1", "phases") or D.has("fa2", "phases")):
         return print("  skipped: no results for experiment 10")
-    shapes = sorted({(int(i["dim"]), int(i["seqlen"]), int(i["batch"])) for fl in ("fa1", "fa2") for i, _ in D.pairs.get((fl, "phases"), [])})
+    cond = {"dim": dim}
+    batches = sorted({int(i["batch"]) for fl in ("fa1", "fa2") for i, _ in D.pairs.get((fl, "phases"), []) if int(i["dim"]) == dim})
+    lengths = sorted({int(i["seqlen"]) for fl in ("fa1", "fa2") for i, _ in D.pairs.get((fl, "phases"), []) if int(i["dim"]) == dim})
+    if not batches:
+        return print(f"  skipped: no results for experiment 10 with head dimension {dim}")
+    dyn = args.energy == "dynamic"
+    ekey = "jd" if dyn else "j"
     phases = [("prefill", "Prefill", D.pct_key, "% of peak TFLOPS"), ("decode", "Decode", "pct_bw", "% of peak memory bandwidth"),
-              ("training", "Training (forward + backward)", D.pct_key, "% of peak TFLOPS")]
-    fig, axes = plt.subplots(2, 3, figsize=(15.5, 7.6), squeeze=False)
-    width = 0.26
+              ("training", "Training (fwd + bwd)", D.pct_key, "% of peak TFLOPS")]
+    cols = [("ms", "time per call", lambda p: "time per call (ms)", True),
+            (ekey, "energy per call" + (" (idle subtracted)" if dyn else " (whole board)"), lambda p: "energy per call (J)", True),
+            (None, "throughput", lambda p: f"throughput ({p[3]})", False),
+            (D.gfw_key, "GFlops/W", lambda p: "GFlops/W", False)]
+    fig, axes = plt.subplots(4, 3, figsize=(12.5, 11.0), squeeze=False)
+    gap = 0.05
+    width = min(0.14, 0.84 / (3 * len(lengths)))  # the 3 backends' bars together stay inside one group, whatever the number of lengths
+    shades = [0.42 + 0.58 * i / max(len(lengths) - 1, 1) for i in range(len(lengths))]
     table = []
-    for c, (phase, ptitle, key, ylabel) in enumerate(phases):
-        for r, (k, yl) in enumerate(((key, ylabel), (D.gfw_key, "GFlops/W"))):
-            ax = axes[r, c]
+    for r, ph in enumerate(phases):
+        phase = ph[0]
+        for c, (key, ctitle, ylabel, log_y) in enumerate(cols):
+            k = key or ph[2]
+            ax = axes[c, r]
             ax.grid(axis="x", visible=False)
-            top = 0
-            for si, (dim, n, b) in enumerate(shapes):
+            vals = []
+            for gi, b in enumerate(batches):
                 for bi, backend in enumerate(BACKENDS):
-                    got = D.get(backend, "phases", dim=dim, seqlen=n, batch=b, phase=phase)
-                    st = got[0][1] if got else None
-                    x = si + (bi - 1) * (width + 0.02)
-                    if st and st["status"] == "ok" and st.get(k) == st.get(k):
-                        ax.bar(x, st[k], width=width, color=COLORS[backend], edgecolor=SURFACE, linewidth=0.8, zorder=3)
-                        top = max(top, st[k])
-                        table.append({"phase": phase, "dim": dim, "seqlen": n, "batch": b, "backend": backend,
-                                      "metric": k, "value": st[k]})
-                    elif st and st["status"] == "OOM":
-                        ax.text(x, 0, "OOM", rotation=90, ha="center", va="bottom", fontsize=6, color=INK2, zorder=5)
-            ax.set_xticks(range(len(shapes)), [f"{fmt_n(n)}\n{b}\n{d}" for d, n, b in shapes])
+                    for ni, n in enumerate(lengths):
+                        got = D.get(backend, "phases", dim=dim, seqlen=n, batch=b, phase=phase)
+                        st = got[0][1] if got else None
+                        x = gi + (bi - 1) * (len(lengths) * width + gap) + (ni - (len(lengths) - 1) / 2) * width
+                        if st and st["status"] == "ok" and st.get(k) == st.get(k):
+                            ax.bar(x, st[k], width=width, color=tint(COLORS[backend], shades[ni]), edgecolor=SURFACE, linewidth=0.7, zorder=3)
+                            vals.append(st[k])
+                            table.append({"phase": phase, "dim": dim, "seqlen": n, "batch": b, "backend": backend,
+                                          "metric": k, "value": st[k]})
+                        elif st and st["status"] == "OOM":
+                            ax.text(x, 0.02, "OOM", rotation=90, ha="center", va="bottom", fontsize=6, color=INK2, zorder=5,
+                                    transform=ax.get_xaxis_transform())
+            ax.set_xticks(range(len(batches)), [f"B = {b}" for b in batches])
             ax.tick_params(axis="x", length=0)
-            ax.set_ylim(0, top * 1.1 if top else 1)
-            ax.set_ylabel(yl)
-            if r == 0:
-                ax.set_title(ptitle)
-                if phase == "decode" and top > 100:
+            if log_y and vals:
+                ax.set_yscale("log")
+                ax.yaxis.set_major_locator(LogLocator(base=10, subs=(1,) if max(vals) / min(vals) > 1e3 else (1, 2, 5)))
+                ax.yaxis.set_major_formatter(FuncFormatter(fmt_g))
+                ax.yaxis.set_minor_formatter(NullFormatter())
+                ax.set_ylim(min(vals) / 2, max(vals) * 1.5)
+            else:
+                ax.set_ylim(0, max(vals) * 1.1 if vals else 1)
+                if key is None and phase == "decode" and vals and max(vals) > 100:
                     ax.axhline(100, color=AXIS, lw=0.8, zorder=2)
-            if r == 1:
-                ax.set_xlabel("sequence length N  /  batch B  /  head dimension d")
-    backend_legend(fig, ncol=3)
+            if r == 0 or key is None:  # one label per row; the throughput row keeps its own, its unit differs in decode
+                ax.set_ylabel(ylabel(ph), fontsize=7.5)
+            if c == 0:
+                ax.set_title(ph[1])
+    handles = [tuple(Patch(facecolor=tint(COLORS[b_], s)) for s in shades) for b_ in BACKENDS]
+    fig.legend(handles=handles, labels=[NAMES[b_] for b_ in BACKENDS], ncol=3, fontsize=8, loc="outside upper right",
+               handler_map={tuple: HandlerTuple(ndivide=None, pad=0)}, handlelength=2.6, alignment="right",
+               title="bars light to dark: N = " + ", ".join(fmt_n(n) for n in lengths), title_fontsize=8)
     over = any(row["metric"] == "pct_bw" and row["value"] > 100 for row in table)
-    title(fig, "Experiment 10: prefill, decode and training",
-          "8 heads, fp16, default tile. Prefill and training: 100 \u00d7 (F / t) / 312 TFLOPS, with F = 4 \u00b7 B \u00b7 H \u00b7 N\u00b2 \u00b7 d \u00b7 c "
-          "(training 3.5 \u00d7 F). Decode: 100 \u00d7 BW / 1555 GB/s, with BW = 2 \u00b7 B \u00b7 N \u00b7 H_kv \u00b7 d \u00b7 2 bytes / t, "
-          "the K/V cache read once."
+    title(fig, f"Experiment 10: prefill, decode and training, head dimension {dim}",
+          f"8 heads, fp16, default tile, grouped by batch size B. Time and energy are per call (energy of the whole board"
+          + (", idle power subtracted" if dyn else ", idle power included") + "), on a log axis; OOM = the layer did not fit. "
+          "Prefill and training: 100 × (F / t) / 312 TFLOPS, with F = 4 · B · H · N² · d · c (training 3.5 × F). "
+          "Decode: 100 × BW / 1555 GB/s, with BW = 2 · B · N · H_kv · d · 2 bytes / t, the K/V cache read once."
           + (" Values above 100% mean the cache stayed in the 40 MB L2 cache." if over else "")
-          + " Decode does F / bytes = H / H_kv FLOPs per byte of K/V read (1 for 8 heads without grouped-query attention), against "
-            "312 TFLOPS / 1555 GB/s \u2248 200 needed to reach the compute peak, so its GFlops/W is small by nature: compare backends within a phase, not phases.")
+          + " Decode does F / bytes = H / H_kv FLOPs per byte of K/V read, against 312 TFLOPS / 1555 GB/s ≈ 200 needed to reach "
+            "the compute peak, so its GFlops/W is small by nature: compare backends within a phase, not phases. "
+            f"Numbers are in data/fig06_phases.csv.")
     save(fig, "fig06_phases", args, table, ["phase", "dim", "seqlen", "batch", "backend", "metric", "value"])
 
 
 # ----------------------------------------------------------------------------------------------
-FIGURES = {1: ("time and energy against N", (fig1_seqlen_batch, fig1_models)),
-           2: ("speedup and energy-saving grid", (fig2_speedup_grid,)),
+FIGURES = {1: ("time, energy and power against N, B, heads and head dimension; models of experiment 4", (fig1_sweeps,)),
+           2: ("speedup and energy saving over standard, as bars", (fig2_speedup_grid,)),
            3: ("percent of peak and GFlops/W", (fig3_efficiency,)),
            4: ("tile, shared-memory and split-KV choices (a table; --fig4 plot for energy against time)", (fig4,)),
            5: ("causal and precision, paired bars", (fig5_paired,)),
@@ -930,14 +1054,19 @@ def main():
     p.add_argument("--standard-from", choices=["fa1", "fa2"], default="fa2", help="results file for the `standard` curves")
     p.add_argument("--pct", choices=["peak", "clock"], default="peak",
                    help="percent of the 312 TFLOPS peak, or of the peak at the measured SM clock")
-    p.add_argument("--batches", type=int, nargs="+", default=[1, 8], help="batch sizes for the experiment-4 charts, one pair of files each")
+    p.add_argument("--models", nargs="+", default=DEFAULT_MODELS, choices=MODELS,
+                   help="the models of experiment 4 drawn in fig01_models_* (at most 4); models without results are left out")
+    p.add_argument("--tdp-w", type=float, default=250.0, help="figure 1: board power line in the power block, 0 for none")
     p.add_argument("--xmax", type=float, default=25, help="figure 4: widest time difference shown, in percent")
     p.add_argument("--fig4", choices=["table", "plot"], default="table", help="figure 4 as a table or as energy-against-time panels")
+    p.add_argument("--phases-dim", type=int, default=128, choices=[64, 128], help="figure 6: the head dimension drawn")
     p.add_argument("--include-decode", action="store_true", help="figure 3: also count decode rows")
     p.add_argument("--peak-tflops", type=float, default=312.0)
     p.add_argument("--peak-clock-mhz", type=float, default=1410.0)
     p.add_argument("--peak-bw-gbs", type=float, default=1555.0)
     args = p.parse_args()
+    if len(args.models) > len(MODEL_COLORS):
+        p.error(f"--models: at most {len(MODEL_COLORS)} models")
 
     rows = load_results(args.results)
     if not rows:

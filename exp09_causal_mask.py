@@ -14,7 +14,7 @@ NAME = "causal_mask"
 def run(session):
     """Experiment 9: causal mask off and on, same shapes."""
     causal_modes = (False, True)
-    seqlens = (512, 32768)
+    seqlens = (512, 2048, 8192, 32768)
     batches = (1, 8)
     dims = (64, 128)
     heads = 8

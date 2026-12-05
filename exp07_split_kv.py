@@ -18,7 +18,7 @@ def run(session):
     """Experiment 7: split-KV off, a chosen number of splits, and FA-2's own choice (FA-2 only)."""
     phases = ("prefill", "decode")
     splits = ("default", 1, 2, 4, 8, 16, 32)
-    seqlens = (512, 32768)
+    seqlens = (512, 2048, 8192, 32768)
     heads_list = (1, 8)
     dims = (64, 128)
     batch = 1

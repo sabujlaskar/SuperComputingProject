@@ -14,7 +14,7 @@ def run(session):
     """Experiment 6: Q in registers and shared Q/K memory (FA-2 only, patched build)."""
     tiles = ("64,64,4", "128,64,4", "128,128,4")
     modes = ((False, False), (True, False), (True, True))  # (q_in_regs, share_qk)
-    seqlens = (512, 32768)
+    seqlens = (512, 2048, 8192, 32768)
     batches = (1, 8)
     dims = (64, 128)
     heads, causal = 8, True
