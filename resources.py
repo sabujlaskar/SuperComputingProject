@@ -306,11 +306,11 @@ def main():
                                    dim=dim, causal=causal, tile=tile, q_in_regs=q_in_regs,
                                    share_qk=share_qk)
 
-    # Split-KV settings (FA-2 only), the same shapes as Experiment 7 in measure.py
+    # Split-KV settings (FA-2 only), the same shapes as Experiment 7 (its four lengths)
     if args.flash == "fa2" and not args.tiles:
         splits = ("default", 1, 2, 4, 8, 16, 32)
         for dim in (64, 128):
-            for seqlen in (512, 32768):
+            for seqlen in (512, 2048, 8192, 32768):
                 for heads in (1, 8):
                     for phase in ("prefill", "decode"):
                         for num_splits in splits:

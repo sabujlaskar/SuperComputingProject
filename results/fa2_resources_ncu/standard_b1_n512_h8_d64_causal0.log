@@ -1,6 +1,6 @@
-==PROF== Connected to process 920977 (/sw/eb/sw/Python/3.10.4-GCCcore-11.3.0/bin/python3.10)
+==PROF== Connected to process 3093042 (/sw/eb/sw/Python/3.10.4-GCCcore-11.3.0/bin/python3.10)
 ==ERROR== ERR_NVGPUCTRPERM - The user does not have permission to access NVIDIA GPU Performance Counters on the target device 0. For instructions on enabling permissions and to get more information see https://developer.nvidia.com/ERR_NVGPUCTRPERM
-==PROF== Disconnected from process 920977
+==PROF== Disconnected from process 3093042
 ==WARNING== No kernels were profiled.
 ==WARNING== Profiling kernels launched by child processes requires the --target-processes all option.
 ==WARNING== Refer https://docs.nvidia.com/nsight-compute/NsightComputeCli/index.html#nvtx-filtering for NVTX Filtering usage.

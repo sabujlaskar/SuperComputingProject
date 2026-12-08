@@ -18,7 +18,8 @@ Figures
   2  speedup and energy saving over `standard` as bars, one panel per batch size, one group per N (exp. 1)
   3  percent of peak and GFlops/W for each experiment and FlashAttention version
   4  a table per experiment (5, 6, 7): one row per workload and one column for every configuration measured (tile and
-     warps, shared-memory mode, number of splits), with its time and energy relative to the fastest; --fig4 plot
+     warps, shared-memory mode, number of splits), with its time and energy relative to the fastest (exp. 7 also
+     shows how many splits FA-2 chose in its default cell); --fig4 plot
      draws energy against time with the 5% band instead
   5  causal against non-causal, and fp16 against bf16, as paired bars (exp. 9 and 8)
   6  prefill, decode and training as a 4 x 3 grid, one row for each of time, energy, percent of peak and
@@ -695,6 +696,60 @@ def signed_pct(v):
     return "0.0%" if abs(v) < 0.05 else f"{v:+.1f}%".replace("-", "\u2212")
 
 
+SM_COUNT = 108  # SMs of an A100. FA-2 2.5.6 gives its split rule this count unchanged (checked against the resources run)
+
+
+def fa2_default_splits(dim, seqlen_q, seqlen_k, batch, heads, sms=SM_COUNT):
+    """Number of splits FA-2 2.5.6 picks when it is left to choose (num_splits 0, no dropout): its own rule from
+    flash_api.cpp (set_params_splitkv and num_splits_heuristic), written out again. It splits only when the grid is
+    below 80% of the SMs, then takes the smallest eligible count whose wave efficiency is within 85% of the best.
+    It reproduces every case in the resources run (see measured_default_splits); the CSV says where each value is from."""
+    ceil = lambda a, b: -(-a // b)
+    block_n = 256 if dim <= 64 else (128 if dim <= 128 else 64)  # the split-KV kernel's key block
+    n_blocks = ceil(seqlen_k, block_n)
+    grid = batch * heads * ceil(seqlen_q, 64)  # the split-KV kernel's query block is 64
+    if grid >= 0.8 * sms:
+        return 1
+    top = min(128, sms, n_blocks)
+    eligible = lambda n: n == 1 or ceil(n_blocks, n) != ceil(n_blocks, n - 1)  # same keys per split as n - 1: skip
+    eff = []
+    for n in range(1, top + 1):
+        waves = grid * n / sms
+        eff.append(waves / math.ceil(waves) if eligible(n) else 0.0)
+    for n in range(1, top + 1):
+        if eligible(n) and eff[n - 1] >= 0.85 * max(eff):
+            return n
+    return 1
+
+
+def measured_default_splits(results_dir):
+    """{(phase, d, causal, N, B, H): splits FA-2 chose} from results/fa2_resources.csv, which records the size of the
+    grid of every kernel launch: splits = grid_blocks / (query blocks x B x H), with 1 query block in decode and
+    N / 64 in prefill. A launch of the normal (non-split) kernel counts as 1. {} if the file is not there."""
+    path = os.path.join(results_dir, "fa2_resources.csv")
+    out = {}
+    if not os.path.exists(path):
+        return out
+    with open(path, newline="") as f:
+        for r in csv.DictReader(f):
+            kernel = r["kernel_name"]
+            if r["backend"] != "fa2" or r["num_splits"] != "default" or r["phase"] not in ("prefill", "decode") \
+                    or r["status"] == "OOM" or "combine" in kernel:
+                continue
+            n, b, h = int(r["seqlen"]), int(r["batch"]), int(r["heads"])
+            if "flash_fwd_splitkv_kernel" in kernel:
+                per_split = (1 if r["phase"] == "decode" else -(-n // 64)) * b * h
+                if int(r["grid_blocks"]) % per_split:
+                    continue
+                splits = int(r["grid_blocks"]) // per_split
+            elif kernel.startswith("void flash_fwd_kernel"):
+                splits = 1
+            else:
+                continue
+            out.setdefault((r["phase"], int(r["dim"]), r["causal"], n, b, h), splits)
+    return out
+
+
 def config_order(r):
     """Sort key for the configurations of experiments 5 to 7: the library default first, then by warps, tile and mode
     (experiment 5, 6) or by number of splits (experiment 7)."""
@@ -739,6 +794,12 @@ def fig4_table(D, args):
             if r["status"] != "ok":
                 failed[tuple(r[k] for k in pareto.GROUP)].setdefault(lab, "OOM" if r["status"] == "OOM" else "unsupported")
         labels = sorted(meta, key=lambda lab: config_order(meta[lab]))
+        known, used = {}, collections.Counter()
+        if group == "split_kv":  # the number of splits FA-2 chose in its `default` column
+            known = measured_default_splits(args.results)
+            same = sum(fa2_default_splits(d, 1 if ph == "decode" else n, n, b, h) == v for (ph, d, c, n, b, h), v in known.items())
+            print(f"  split-KV default: the rule in this script matches {same} of the {len(known)} cases in {args.results}/fa2_resources.csv"
+                  if known else f"  split-KV default: no {args.results}/fa2_resources.csv, so every count comes from the rule in this script")
         lines, configs = [], []
         for s in pareto.summarize([r for r in D.rows if r["group"] == group and r["status"] == "ok"], pargs):
             wkey = tuple(s[k] for k in pareto.GROUP)
@@ -758,6 +819,13 @@ def fig4_table(D, args):
                     "default_time_pct": rel[dflt][0] if dflt else "", "default_energy_pct": rel[dflt][1] if dflt else "",
                     "fastest_cap_pct": s["fastest_cap_pct"], "chosen_cap_pct": s["chosen_cap_pct"],
                     "verdict": s["verdict"], "flags": s["flags"]}
+            if group == "split_kv":
+                key = (s["phase"], int(s["dim"]), str(s["causal"]), int(s["seqlen"]), int(s["batch"]), int(s["heads"]))
+                source = "resources run" if key in known else "FA-2 rule"
+                used[source] += 1
+                line["default_splits"] = known[key] if key in known else fa2_default_splits(
+                    int(s["dim"]), 1 if s["phase"] == "decode" else int(s["seqlen"]), int(s["seqlen"]), int(s["batch"]), int(s["heads"]))
+                line["default_splits_source"] = source
             for lab in labels:  # one value per configuration: percent, the failure, or empty if it was not run
                 line[f"time[{lab}]"], line[f"energy[{lab}]"] = rel.get(lab, (failed[wkey].get(lab, ""),) * 2)
             lines.append(line)
@@ -812,11 +880,15 @@ def fig4_table(D, args):
                 f"Power cap = share of the samples in the measurement window in which the software power cap was active "
                 f"(power_cap_fraction, mean of the repeats), for the fastest and the chosen configuration; at 100% the GPU was power-limited "
                 f"for the whole window. Every configuration is in data/fig04_{group}_configs.csv, and the cells above are the time[...] and "
-                f"energy[...] columns of data/fig04_{group}.csv.")
+                f"energy[...] columns of data/fig04_{group}.csv."
+                + (f"\nThe small number under the default cell is how many splits FA-2 chose on its own (1 = no split): grid_blocks / "
+                   f"(query blocks \u00d7 B \u00d7 H) from the resources run for {used['resources run']} rows, and FA-2's own selection rule, "
+                   f"written out again in make_figures.py, for {used['FA-2 rule']} rows"
+                   + (f" (it reproduces {same} of {len(known)} cases the resources run has)." if known else ".") if group == "split_kv" else ""))
         wrapped = "\n".join(textwrap.fill(p, int(width * 17)) for p in note.split("\n"))
         sup_h = 0.28  # the line over the configuration columns
         head_lines = max(c[0].count("\n") + 1 for c in cols)
-        row_h, head_h, top_h = 0.4, 0.2 + 0.14 * head_lines + sup_h, 0.5
+        row_h, head_h, top_h = (0.52 if group == "split_kv" else 0.4), 0.2 + 0.14 * head_lines + sup_h, 0.5
         foot_h = 0.2 + 0.15 * (wrapped.count("\n") + 1)
         height = top_h + head_h + row_h * len(lines) + foot_h
         fig = plt.figure(figsize=(width, height), layout="none")
@@ -857,9 +929,13 @@ def fig4_table(D, args):
                         ax.add_patch(Rectangle(**box, facecolor=BLUE_RAMP[0], edgecolor="none", zorder=0))
                     if lab == r["default"]:
                         ax.add_patch(Rectangle(**box, facecolor="none", edgecolor=INK2, linewidth=0.8, zorder=1))
-                ax.text(x1 if al == "r" else x0, y - row_h / 2, text, fontsize=7.2 if lab else 7.5, va="center",
+                split_row = group == "split_kv" and lab is not None  # leaves room under the numbers for the split count
+                ax.text(x1 if al == "r" else x0, y - (0.23 if split_row else row_h / 2), text, fontsize=7.2 if lab else 7.5, va="center",
                         ha="right" if al == "r" else "left", multialignment="right" if al == "r" else "left", linespacing=1.25,
                         color=INK2 if dim else INK, fontweight="bold" if bold else "normal", zorder=3)
+                if split_row and lab == "default" and r.get("default_splits") and text[0] in "+\u2212-0":
+                    n = r["default_splits"]
+                    ax.text(x1, y - 0.43, f"({n} split{'' if n == 1 else 's'})", fontsize=6.3, color=INK2, va="center", ha="right", zorder=3)
             y -= row_h
             ax.plot([pad, width - pad], [y, y], color=GRID, lw=0.5)
         ax.text(0.0, foot_h - 0.1, wrapped, fontsize=7, color=INK2, va="top", ha="left", linespacing=1.35)
